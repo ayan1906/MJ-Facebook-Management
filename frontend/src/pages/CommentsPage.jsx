@@ -58,6 +58,9 @@ export default function CommentsPage() {
     queryKey: ['customer', user?.id, 'comments', queryParams],
     queryFn: ({ signal }) => automationApi.listComments(queryParams, { signal }),
     staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+    refetchOnReconnect: true,
     placeholderData: keepPreviousData,
   })
 

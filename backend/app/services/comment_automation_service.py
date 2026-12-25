@@ -136,30 +136,41 @@ def parse_timestamp(value: Any) -> datetime | None:
 
 def parse_page_feed_comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract supported Facebook Page feed comment events from an official Meta webhook payload."""
-    if payload.get("object") != "page":
+    if str(payload.get("object") or "").lower() != "page":
         return []
 
     events: list[dict[str, Any]] = []
     for entry in payload.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
         fb_page_id = str(entry.get("id") or "").strip()
         if not fb_page_id:
             continue
         for change in entry.get("changes") or []:
-            if change.get("field") != "feed":
+            if not isinstance(change, dict):
+                continue
+            if str(change.get("field") or "").lower() != "feed":
                 continue
             val = change.get("value") or {}
-            if val.get("item") != "comment":
+            if not isinstance(val, dict):
+                continue
+            if str(val.get("item") or "").lower() != "comment":
                 continue
             verb = str(val.get("verb") or "add").lower()
-            comment_id = str(val.get("comment_id") or "").strip()
+            comment_id = str(val.get("comment_id") or val.get("id") or "").strip()
             if not comment_id:
                 continue
+
+            post_obj = val.get("post") if isinstance(val.get("post"), dict) else {}
+            post_id = str(val.get("post_id") or post_obj.get("id") or "").strip() or None
 
             sender_obj = val.get("from") if isinstance(val.get("from"), dict) else {}
             sender_id = str(sender_obj.get("id") or val.get("sender_id") or "").strip() or None
             sender_name = str(sender_obj.get("name") or val.get("sender_name") or "").strip() or None
             message = str(val.get("message") or "")
             created_raw = val.get("created_time")
+            if isinstance(created_raw, str) and created_raw.strip().isdigit():
+                created_raw = int(created_raw.strip())
 
             key_raw = f"{fb_page_id}:{comment_id}:{verb}:{created_raw or ''}:{message}"
             event_key = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()
@@ -171,7 +182,7 @@ def parse_page_feed_comment_events(payload: dict[str, Any]) -> list[dict[str, An
                     "field": "feed",
                     "verb": verb,
                     "fb_comment_id": comment_id,
-                    "fb_post_id": str(val.get("post_id") or "").strip() or None,
+                    "fb_post_id": post_id,
                     "parent_comment_id": str(val.get("parent_id") or "").strip() or None,
                     "sender_id": sender_id,
                     "sender_name": sender_name,
@@ -189,7 +200,7 @@ def match_reply_rule(
     comment_text: str,
 ) -> CommentReplyRule | None:
     """Return the highest-priority enabled keyword rule matching comment_text (case-insensitive)."""
-    normalized = (comment_text or "").strip().lower()
+    normalized = " ".join((comment_text or "").split()).lower()
     if not normalized:
         return None
 
@@ -207,7 +218,7 @@ def match_reply_rule(
     ).all()
 
     for rule in rules:
-        kw = (rule.keyword or "").strip().lower()
+        kw = " ".join((rule.keyword or "").split()).lower()
         if kw and kw in normalized:
             return rule
     return None
@@ -303,6 +314,13 @@ def _send_reply_for_comment(
             meta_reply_id=comment.meta_reply_id,
         )
         db.commit()
+        logger.info(
+            "comment_reply_sent comment_id=%s workspace=%s rule=%s meta_reply_id=%s",
+            comment.fb_comment_id,
+            comment.workspace_id,
+            rule_name,
+            comment.meta_reply_id,
+        )
         return comment
     except MetaGraphError as exc:
         comment.reply_status = "failed"
@@ -327,6 +345,14 @@ def _send_reply_for_comment(
             error_message=comment.error_message,
         )
         db.commit()
+        logger.warning(
+            "comment_reply_failed comment_id=%s workspace=%s category=%s code=%s subcode=%s",
+            comment.fb_comment_id,
+            comment.workspace_id,
+            exc.category,
+            exc.code,
+            exc.subcode,
+        )
         return comment
 
 
@@ -487,6 +513,14 @@ def process_comment_event(db: Session, event_data: dict[str, Any]) -> Comment | 
         return comment
 
     matched_rule = match_reply_rule(db, page.workspace_id, page.id, message)
+    logger.info(
+        "comment_rule_eval page=%s workspace=%s comment_id=%s matched_rule=%s msg_len=%d",
+        fb_page_id,
+        page.workspace_id,
+        fb_comment_id,
+        matched_rule.name if matched_rule else None,
+        len(message),
+    )
     if matched_rule is not None:
         return _send_reply_for_comment(
             db,

@@ -1,12 +1,13 @@
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import hmac
+import logging
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -18,7 +19,31 @@ from app.services.comment_automation_service import (
     verify_webhook_signature,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+
+def _summarize_payload_shape(payload: dict[str, Any]) -> list[str]:
+    """Return safe structural summary of webhook payload (no message text or PII)."""
+    obj = str(payload.get("object") or "unknown")
+    summary: list[str] = []
+    for entry in payload.get("entry") or []:
+        page_id = str(entry.get("id") or "?")
+        changes = entry.get("changes") or []
+        if not changes:
+            summary.append(f"object={obj} page={page_id} changes=0")
+            continue
+        for ch in changes:
+            field = str(ch.get("field") or "?")
+            val = ch.get("value") if isinstance(ch.get("value"), dict) else {}
+            item = str(val.get("item") or "?")
+            verb = str(val.get("verb") or "?")
+            has_cid = bool(val.get("comment_id") or val.get("id"))
+            summary.append(
+                f"object={obj} page={page_id} field={field} item={item} verb={verb} has_comment_id={has_cid}"
+            )
+    return summary or [f"object={obj} entries=0"]
 
 
 @router.get("/meta", response_class=PlainTextResponse)
@@ -35,8 +60,10 @@ def verify_meta_webhook(
         and hub_verify_token
         and hmac.compare_digest(hub_verify_token, expected_token)
     ):
+        logger.info("meta_webhook_verify status=ok")
         return PlainTextResponse(content=hub_challenge, status_code=200)
 
+    logger.warning("meta_webhook_verify status=failed mode=%s", hub_mode)
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Webhook verification failed.",
@@ -52,7 +79,10 @@ async def receive_meta_webhook(
     """Verify HMAC-SHA256 signature, persist events idempotently, and process asynchronously."""
     raw_body = await request.body()
     sig_header = request.headers.get("X-Hub-Signature-256")
+    logger.info("meta_webhook_received bytes=%d has_sig=%s", len(raw_body), bool(sig_header))
+
     if not verify_webhook_signature(raw_body, sig_header):
+        logger.warning("meta_webhook_signature status=invalid bytes=%d", len(raw_body))
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid webhook signature.",
@@ -61,12 +91,16 @@ async def receive_meta_webhook(
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
+        logger.warning("meta_webhook_json status=invalid")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid JSON webhook payload.",
         ) from exc
 
-    events = parse_page_feed_comment_events(payload)
+    shape = _summarize_payload_shape(payload) if isinstance(payload, dict) else ["non_dict"]
+    events = parse_page_feed_comment_events(payload) if isinstance(payload, dict) else []
+    logger.info("meta_webhook_parsed count=%d shape=%s", len(events), "; ".join(shape[:5]))
+
     accepted_ids = []
     duplicate_count = 0
 
@@ -76,6 +110,12 @@ async def receive_meta_webhook(
         )
         if existing is not None:
             duplicate_count += 1
+            logger.info(
+                "meta_webhook_duplicate page=%s comment_id=%s verb=%s",
+                ev["fb_page_id"],
+                ev["fb_comment_id"],
+                ev.get("verb"),
+            )
             continue
 
         serializable = dict(ev)
@@ -91,18 +131,36 @@ async def receive_meta_webhook(
             payload_json=json.dumps(serializable),
             processed_at=None,
         )
-        db.add(record)
+        # Use a savepoint so a single duplicate never rolls back earlier accepted events
         try:
-            db.flush()
+            with db.begin_nested():
+                db.add(record)
+                db.flush()
             accepted_ids.append(record.id)
         except IntegrityError:
-            db.rollback()
             duplicate_count += 1
+            logger.info(
+                "meta_webhook_duplicate_race page=%s comment_id=%s",
+                ev["fb_page_id"],
+                ev["fb_comment_id"],
+            )
 
     if accepted_ids:
-        db.commit()
+        try:
+            db.commit()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("meta_webhook_commit_failed count=%d err=%s", len(accepted_ids), type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to persist webhook events.",
+            ) from exc
+
+        logger.info("meta_webhook_committed accepted=%d duplicates=%d", len(accepted_ids), duplicate_count)
         for event_id in accepted_ids:
             background_tasks.add_task(process_stored_webhook_event, event_id)
+    else:
+        logger.info("meta_webhook_noop accepted=0 duplicates=%d", duplicate_count)
 
     return {
         "status": "accepted",

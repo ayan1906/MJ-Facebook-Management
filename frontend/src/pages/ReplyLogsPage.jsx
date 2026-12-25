@@ -49,6 +49,9 @@ export default function ReplyLogsPage() {
     queryKey: ['customer', user?.id, 'reply-logs', queryParams],
     queryFn: ({ signal }) => automationApi.listLogs(queryParams, { signal }),
     staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+    refetchOnReconnect: true,
     placeholderData: keepPreviousData,
   })
 

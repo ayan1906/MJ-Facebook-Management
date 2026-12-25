@@ -410,3 +410,70 @@ def test_reply_errors_rate_limit_retry_permission_and_token_invalidation(monkeyp
         assert p.connection_status == "needs_reauthorization"
         assert p.token_is_valid is False
         assert p.automation_enabled is False
+
+
+def test_webhook_batch_duplicate_savepoint_and_variant_payloads(monkeypatch, comment_env):
+    SessionLocal, _make_token, settings = comment_env
+    client = TestClient(app)
+
+    # Variant payload: nested post.id, fallback value.id, string epoch created_time
+    variant = {
+        "object": "Page",
+        "entry": [
+            {
+                "id": "PAGE_BATCH",
+                "changes": [
+                    {
+                        "field": "FEED",
+                        "value": {
+                            "item": "COMMENT",
+                            "verb": "add",
+                            "id": "VAR_C1",
+                            "post": {"id": "PAGE_BATCH_P1"},
+                            "message": "  PRICE??  ",
+                            "created_time": "1798000001",
+                        },
+                    },
+                    # Exact duplicate inside the same batch
+                    {
+                        "field": "FEED",
+                        "value": {
+                            "item": "COMMENT",
+                            "verb": "add",
+                            "id": "VAR_C1",
+                            "post": {"id": "PAGE_BATCH_P1"},
+                            "message": "  PRICE??  ",
+                            "created_time": "1798000001",
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+
+    parsed = parse_page_feed_comment_events(variant)
+    assert len(parsed) == 2
+    assert parsed[0]["fb_comment_id"] == "VAR_C1"
+    assert parsed[0]["fb_post_id"] == "PAGE_BATCH_P1"
+    assert parsed[0]["comment_created_at"] is not None
+
+    monkeypatch.setattr(
+        "app.services.comment_automation_service.process_comment_event",
+        lambda _db, _ev: None,
+    )
+    body = json.dumps(variant).encode("utf-8")
+    sig = _sign_body(settings.meta_app_secret, body)
+    res = client.post(
+        "/api/v1/webhooks/meta",
+        content=body,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig},
+    )
+    assert res.status_code == 200
+    assert res.json()["accepted"] == 1
+    assert res.json()["duplicates"] == 1
+
+    # Savepoint preserved the first event even though the second hit IntegrityError
+    with SessionLocal() as db:
+        rows = db.scalars(select(MetaWebhookEvent)).all()
+        assert len(rows) == 1
+        assert rows[0].fb_page_id == "PAGE_BATCH"
