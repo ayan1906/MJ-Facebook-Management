@@ -1,0 +1,408 @@
+from datetime import datetime, timezone
+import time
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+
+from app.core.config import get_settings
+
+REQUIRED_META_PERMISSIONS: dict[str, str] = {
+    "pages_show_list": "Discover Facebook Pages you manage",
+    "pages_read_engagement": "Read Page engagement and post metadata",
+    "pages_read_user_content": "Read customer comments on Page posts",
+    "pages_manage_engagement": "Reply to customer comments",
+    "pages_messaging": "Read and reply to Facebook Messenger conversations",
+    "pages_manage_metadata": "Manage Page webhook subscriptions and metadata",
+}
+
+_TRANSIENT_ERROR_CODES = {1, 2, 4, 17, 32, 341, 613}
+_REAUTH_ERROR_CODES = {190, 102}
+_REAUTH_SUBCODES = {458, 459, 460, 463, 464, 467, 490}
+_PERMISSION_ERROR_CODES = {10, 200, 294}
+
+
+class MetaGraphError(RuntimeError):
+    """Safe Meta Graph API error that never exposes access tokens or app secrets."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        subcode: int | None = None,
+        category: str = "unknown",
+        is_auth_error: bool = False,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.subcode = subcode
+        self.category = category
+        self.is_auth_error = is_auth_error
+
+
+def _graph_base_url() -> str:
+    version = get_settings().meta_graph_api_version.strip() or "v27.0"
+    return f"https://graph.facebook.com/{version}"
+
+
+def _classify_meta_error(
+    status_code: int,
+    code: int | None,
+    subcode: int | None,
+) -> tuple[str, bool]:
+    """Classify Meta API errors accurately so transient/field bugs never expire tokens."""
+    if code in _REAUTH_ERROR_CODES or subcode in _REAUTH_SUBCODES:
+        return "needs_reauth", True
+    if code in _PERMISSION_ERROR_CODES or (isinstance(code, int) and 200 <= code <= 299):
+        return "permission_missing", False
+    if code in _TRANSIENT_ERROR_CODES or status_code in {429, 500, 502, 503, 504}:
+        return "temporary_error", False
+    if code == 100:
+        # Meta returns type='OAuthException' even for invalid field errors (#100)
+        return "invalid_request", False
+    return "unknown", False
+
+
+def _raise_for_meta_error(resp: httpx.Response, fallback: str) -> dict[str, Any]:
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+
+    if resp.status_code >= 400 or "error" in data:
+        err = data.get("error") or {}
+        code = err.get("code")
+        subcode = err.get("error_subcode")
+        msg = err.get("message") or fallback
+        category, is_auth = _classify_meta_error(resp.status_code, code, subcode)
+        raise MetaGraphError(
+            msg,
+            code=code,
+            subcode=subcode,
+            category=category,
+            is_auth_error=is_auth,
+        )
+    return data
+
+
+def _get_json_with_retry(
+    url: str,
+    params: dict[str, Any] | None,
+    fallback: str,
+    *,
+    retries: int = 2,
+) -> dict[str, Any]:
+    """Perform a GET request with safe exponential backoff for temporary Meta/network errors."""
+    last_error: MetaGraphError | None = None
+    for attempt in range(retries + 1):
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.get(url, params=params)
+        except httpx.HTTPError as exc:
+            last_error = MetaGraphError(
+                "Meta service is temporarily unreachable.",
+                category="temporary_error",
+                is_auth_error=False,
+            )
+            if attempt < retries:
+                time.sleep(0.4 * (2**attempt))
+                continue
+            raise last_error from exc
+
+        try:
+            return _raise_for_meta_error(resp, fallback)
+        except MetaGraphError as exc:
+            last_error = exc
+            if exc.category == "temporary_error" and attempt < retries:
+                time.sleep(0.4 * (2**attempt))
+                continue
+            raise
+
+    raise last_error or MetaGraphError(fallback, category="temporary_error")
+
+
+def _unix_to_utc(value: Any) -> datetime | None:
+    if not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return datetime.fromtimestamp(value, tz=timezone.utc)
+
+
+def build_meta_oauth_url(state: str) -> str:
+    """Build the official Facebook Login OAuth authorization URL."""
+    settings = get_settings()
+    if not settings.is_meta_oauth_configured:
+        raise MetaGraphError(
+            "Meta OAuth is not configured. Set META_APP_ID, META_APP_SECRET, and META_REDIRECT_URI."
+        )
+    version = settings.meta_graph_api_version.strip() or "v27.0"
+    params = {
+        "client_id": settings.meta_app_id.strip(),
+        "redirect_uri": settings.meta_redirect_uri.strip(),
+        "state": state,
+        "scope": ",".join(REQUIRED_META_PERMISSIONS.keys()),
+        "response_type": "code",
+    }
+    return f"https://www.facebook.com/{version}/dialog/oauth?{urlencode(params)}"
+
+
+def exchange_code_for_token(code: str) -> dict[str, Any]:
+    """Exchange OAuth authorization code for a short-lived user access token server-side."""
+    settings = get_settings()
+    if not settings.is_meta_oauth_configured:
+        raise MetaGraphError("Meta OAuth is not configured on the server.")
+
+    url = f"{_graph_base_url()}/oauth/access_token"
+    params = {
+        "client_id": settings.meta_app_id.strip(),
+        "client_secret": settings.meta_app_secret.strip(),
+        "redirect_uri": settings.meta_redirect_uri.strip(),
+        "code": code,
+    }
+    return _get_json_with_retry(url, params, "Failed to exchange Meta authorization code.")
+
+
+def exchange_for_long_lived_user_token(short_lived_token: str) -> dict[str, Any]:
+    """Exchange a short-lived user access token for a long-lived user access token (~60 days)."""
+    settings = get_settings()
+    if not settings.is_meta_oauth_configured:
+        raise MetaGraphError("Meta OAuth is not configured on the server.")
+
+    url = f"{_graph_base_url()}/oauth/access_token"
+    params = {
+        "grant_type": "fb_exchange_token",
+        "client_id": settings.meta_app_id.strip(),
+        "client_secret": settings.meta_app_secret.strip(),
+        "fb_exchange_token": short_lived_token,
+    }
+    return _get_json_with_retry(
+        url,
+        params,
+        "Failed to exchange for a long-lived Meta user access token.",
+    )
+
+
+def debug_access_token(input_token: str) -> dict[str, Any]:
+    """Inspect token validity, expiry, app ownership, profile ID, and scopes via /debug_token.
+
+    Never returns the raw token or app secret.
+    """
+    settings = get_settings()
+    if not settings.is_meta_oauth_configured:
+        raise MetaGraphError("Meta OAuth is not configured on the server.")
+
+    url = f"{_graph_base_url()}/debug_token"
+    app_access_token = f"{settings.meta_app_id.strip()}|{settings.meta_app_secret.strip()}"
+    data = _get_json_with_retry(
+        url,
+        {"input_token": input_token, "access_token": app_access_token},
+        "Failed to validate Meta access token.",
+    )
+    info = data.get("data") or {}
+    err = info.get("error") or {}
+    raw_scopes = info.get("scopes") or []
+    return {
+        "app_id": str(info.get("app_id")) if info.get("app_id") is not None else None,
+        "user_id": str(info.get("user_id")) if info.get("user_id") is not None else None,
+        "profile_id": str(info.get("profile_id")) if info.get("profile_id") is not None else None,
+        "type": info.get("type"),
+        "is_valid": bool(info.get("is_valid")),
+        "expires_at": _unix_to_utc(info.get("expires_at")),
+        "data_access_expires_at": _unix_to_utc(info.get("data_access_expires_at")),
+        "issued_at": _unix_to_utc(info.get("issued_at")),
+        "scopes": [str(s) for s in raw_scopes],
+        "error_code": err.get("code"),
+        "error_subcode": err.get("subcode"),
+        "error_message": err.get("message"),
+    }
+
+
+def fetch_user_permissions(user_access_token: str) -> dict[str, list[str]]:
+    """Inspect granted and declined permissions for the authenticated Meta user."""
+    url = f"{_graph_base_url()}/me/permissions"
+    data = _get_json_with_retry(
+        url,
+        {"access_token": user_access_token},
+        "Failed to inspect granted Meta permissions.",
+    )
+    granted: list[str] = []
+    declined: list[str] = []
+    for entry in data.get("data", []):
+        perm = entry.get("permission")
+        if not perm:
+            continue
+        if entry.get("status") == "granted":
+            granted.append(perm)
+        else:
+            declined.append(perm)
+    return {"granted": granted, "declined": declined}
+
+
+def fetch_accessible_pages(user_access_token: str) -> list[dict[str, Any]]:
+    """Retrieve all accessible Facebook Pages across Meta Graph API pagination."""
+    url: str | None = f"{_graph_base_url()}/me/accounts"
+    params: dict[str, Any] | None = {
+        "fields": "id,name,category,access_token,tasks,picture{url}",
+        "limit": 50,
+        "access_token": user_access_token,
+    }
+    pages: list[dict[str, Any]] = []
+
+    while url:
+        data = _get_json_with_retry(url, params, "Failed to retrieve Facebook Pages from Meta.")
+        for item in data.get("data", []):
+            pic_url = (
+                ((item.get("picture") or {}).get("data") or {}).get("url")
+                if isinstance(item.get("picture"), dict)
+                else None
+            )
+            pages.append(
+                {
+                    "fb_page_id": str(item.get("id", "")),
+                    "name": item.get("name") or "Untitled Page",
+                    "category": item.get("category"),
+                    "picture_url": pic_url,
+                    "tasks": item.get("tasks") or [],
+                    "access_token": item.get("access_token") or "",
+                }
+            )
+        url = (data.get("paging") or {}).get("next")
+        params = None  # paging.next already includes query params
+
+    return pages
+
+
+def fetch_page_metadata(fb_page_id: str, page_access_token: str) -> dict[str, Any]:
+    """Validate a Page access token and fetch fresh Page metadata from Meta.
+
+    Note: `tasks` is only valid on the /me/accounts edge, NOT on /{page_id}.
+    """
+    url = f"{_graph_base_url()}/{fb_page_id}"
+    params = {
+        "fields": "id,name,category,picture{url}",
+        "access_token": page_access_token,
+    }
+    data = _get_json_with_retry(url, params, "Failed to synchronize Facebook Page metadata.")
+    pic_url = (
+        ((data.get("picture") or {}).get("data") or {}).get("url")
+        if isinstance(data.get("picture"), dict)
+        else None
+    )
+    return {
+        "fb_page_id": str(data.get("id", fb_page_id)),
+        "name": data.get("name"),
+        "category": data.get("category"),
+        "picture_url": pic_url,
+    }
+
+
+def subscribe_page_webhooks(
+    fb_page_id: str,
+    page_access_token: str,
+    fields: list[str] | None = None,
+) -> dict[str, Any]:
+    """Subscribe a Facebook Page to webhook fields (default: ['feed']) via Meta Graph API."""
+    subscribed_fields = fields or ["feed"]
+    url = f"{_graph_base_url()}/{fb_page_id}/subscribed_apps"
+    params = {
+        "subscribed_fields": ",".join(subscribed_fields),
+        "access_token": page_access_token,
+    }
+    last_error: MetaGraphError | None = None
+    for attempt in range(3):
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(url, params=params)
+        except httpx.HTTPError as exc:
+            last_error = MetaGraphError(
+                "Meta service is temporarily unreachable while subscribing webhooks.",
+                category="temporary_error",
+            )
+            if attempt < 2:
+                time.sleep(0.4 * (2**attempt))
+                continue
+            raise last_error from exc
+
+        try:
+            data = _raise_for_meta_error(resp, "Failed to subscribe Page webhooks.")
+            return {
+                "success": bool(data.get("success", False)),
+                "subscribed_fields": subscribed_fields,
+            }
+        except MetaGraphError as exc:
+            last_error = exc
+            if exc.category == "temporary_error" and attempt < 2:
+                time.sleep(0.4 * (2**attempt))
+                continue
+            raise
+
+    raise last_error or MetaGraphError("Failed to subscribe Page webhooks.", category="temporary_error")
+
+
+def get_page_webhook_subscriptions(fb_page_id: str, page_access_token: str) -> list[str]:
+    """Fetch currently subscribed webhook fields for this Meta App on the given Page."""
+    app_id = get_settings().meta_app_id.strip()
+    url = f"{_graph_base_url()}/{fb_page_id}/subscribed_apps"
+    data = _get_json_with_retry(
+        url,
+        {"access_token": page_access_token},
+        "Failed to inspect Page webhook subscriptions.",
+    )
+    fields: set[str] = set()
+    for entry in data.get("data", []):
+        if app_id and str(entry.get("id", "")) != app_id:
+            continue
+        for f in entry.get("subscribed_fields") or []:
+            fields.add(str(f))
+    return sorted(fields)
+
+
+def fetch_comment_details(fb_comment_id: str, page_access_token: str) -> dict[str, Any]:
+    """Retrieve comment text, author, created_time, and parent ID from Meta Graph API."""
+    url = f"{_graph_base_url()}/{fb_comment_id}"
+    params = {
+        "fields": "id,message,from{id,name},created_time,parent{id}",
+        "access_token": page_access_token,
+    }
+    data = _get_json_with_retry(url, params, "Failed to retrieve comment details from Meta.")
+    sender = data.get("from") or {}
+    parent = data.get("parent") or {}
+    return {
+        "fb_comment_id": str(data.get("id", fb_comment_id)),
+        "message": data.get("message") or "",
+        "sender_id": str(sender.get("id")) if sender.get("id") else None,
+        "sender_name": sender.get("name"),
+        "created_time": data.get("created_time"),
+        "parent_comment_id": str(parent.get("id")) if parent.get("id") else None,
+    }
+
+
+def reply_to_comment(
+    fb_comment_id: str,
+    page_access_token: str,
+    message: str,
+) -> dict[str, Any]:
+    """Reply to a Facebook comment via official Graph API POST /{comment-id}/comments.
+
+    Does NOT blindly retry timeouts to avoid duplicate posted replies.
+    """
+    if not message or not message.strip():
+        raise MetaGraphError("Reply message cannot be empty.", category="invalid_request")
+
+    url = f"{_graph_base_url()}/{fb_comment_id}/comments"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                url,
+                params={"access_token": page_access_token},
+                json={"message": message.strip()},
+            )
+    except httpx.HTTPError as exc:
+        raise MetaGraphError(
+            "Temporary network error while sending reply to Meta.",
+            category="temporary_error",
+        ) from exc
+
+    data = _raise_for_meta_error(resp, "Failed to send comment reply to Facebook.")
+    return {"id": str(data["id"])} if data.get("id") else {"id": None}
+

@@ -1,0 +1,57 @@
+import asyncio
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.health import router as health_router
+from app.api.v1.router import api_v1_router
+from app.core.config import get_settings
+from app.services.token_health_service import token_health_monitor_loop
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Run lightweight periodic Page token health monitoring while the API is active."""
+    settings = get_settings()
+    stop_event = asyncio.Event()
+    task = None
+    if settings.meta_health_monitor_enabled and settings.is_meta_oauth_configured:
+        task = asyncio.create_task(token_health_monitor_loop(stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+def create_app() -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    settings = get_settings()
+
+    application = FastAPI(
+        title=settings.app_name,
+        debug=settings.debug,
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    application.include_router(health_router)
+    application.include_router(api_v1_router, prefix=settings.api_v1_prefix)
+    return application
+
+
+app = create_app()

@@ -1,0 +1,601 @@
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import logging
+from typing import Any
+import uuid
+
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.encryption import TokenEncryptionError, decrypt_token
+from app.database.session import SessionLocal
+from app.integrations.meta_graph import (
+    MetaGraphError,
+    fetch_comment_details,
+    get_page_webhook_subscriptions,
+    reply_to_comment,
+    subscribe_page_webhooks,
+)
+from app.models.comment import Comment
+from app.models.comment_reply_rule import CommentReplyRule
+from app.models.facebook_page import FacebookPage
+from app.models.reply_log import ReplyLog
+from app.models.reply_setting import ReplySetting
+from app.models.webhook_event import MetaWebhookEvent
+
+logger = logging.getLogger(__name__)
+
+COMMENT_REQUIRED_PERMISSIONS = [
+    "pages_show_list",
+    "pages_read_engagement",
+    "pages_read_user_content",
+    "pages_manage_engagement",
+    "pages_manage_metadata",
+]
+
+
+def verify_webhook_signature(raw_body: bytes, signature_header: str | None) -> bool:
+    """Verify Meta X-Hub-Signature-256 header using HMAC-SHA256 and META_APP_SECRET."""
+    secret = get_settings().meta_app_secret.strip()
+    if not secret or not signature_header or not signature_header.startswith("sha256="):
+        return False
+    provided = signature_header.split("=", 1)[1].strip()
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(provided, expected)
+
+
+def check_page_automation_readiness(page: FacebookPage) -> tuple[bool, list[str]]:
+    """Return (is_ready, blocker_messages) for enabling comment auto-reply on a Page."""
+    blockers: list[str] = []
+    if not page.is_connected or page.connection_status != "connected":
+        blockers.append("Facebook Page is not actively connected.")
+    if not page.encrypted_page_access_token or page.token_is_valid is False:
+        blockers.append("Valid Page access token is required.")
+
+    subscribed_fields = (
+        json.loads(page.webhook_subscribed_fields) if page.webhook_subscribed_fields else []
+    )
+    if not page.webhook_subscribed or "feed" not in subscribed_fields:
+        blockers.append("Page webhook subscription for 'feed' events is not active.")
+
+    granted = set(json.loads(page.granted_permissions) if page.granted_permissions else [])
+    missing = [p for p in COMMENT_REQUIRED_PERMISSIONS if p not in granted]
+    if missing:
+        blockers.append(f"Missing required permissions: {', '.join(missing)}.")
+
+    return len(blockers) == 0, blockers
+
+
+def sync_page_webhook_subscription(
+    db: Session,
+    page: FacebookPage,
+) -> tuple[FacebookPage, MetaGraphError | None]:
+    """Subscribe the Page to Meta 'feed' webhook events and persist the verified status."""
+    now = datetime.now(timezone.utc)
+    if not page.encrypted_page_access_token:
+        page.webhook_subscribed = False
+        page.webhook_last_error = "Valid Page token is missing. Please reconnect Facebook."
+        db.commit()
+        return page, MetaGraphError(page.webhook_last_error, category="needs_reauth", is_auth_error=True)
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+    except TokenEncryptionError:
+        page.webhook_subscribed = False
+        page.webhook_last_error = "Stored Page authorization could not be decrypted."
+        db.commit()
+        return page, MetaGraphError(page.webhook_last_error, category="needs_reauth", is_auth_error=True)
+
+    try:
+        subscribe_page_webhooks(page.fb_page_id, token, fields=["feed"])
+        fields = get_page_webhook_subscriptions(page.fb_page_id, token)
+        has_feed = "feed" in fields
+        page.webhook_subscribed = has_feed
+        page.webhook_subscribed_fields = json.dumps(fields)
+        page.webhook_subscribed_at = now if has_feed else page.webhook_subscribed_at
+        page.webhook_last_error = (
+            None
+            if has_feed
+            else "Meta did not confirm 'feed' webhook subscription. Check Page permissions and Webhook setup."
+        )
+        if not has_feed:
+            page.automation_enabled = False
+        db.commit()
+        return page, None
+    except MetaGraphError as exc:
+        page.webhook_last_error = str(exc)
+        if exc.category == "needs_reauth":
+            page.connection_status = "needs_reauthorization"
+            page.token_is_valid = False
+            page.automation_enabled = False
+            page.webhook_subscribed = False
+        elif exc.category == "permission_missing":
+            page.connection_status = "permission_missing"
+            page.automation_enabled = False
+            page.webhook_subscribed = False
+        db.commit()
+        return page, exc
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and value > 0:
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            iso = value.strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def parse_page_feed_comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract supported Facebook Page feed comment events from an official Meta webhook payload."""
+    if payload.get("object") != "page":
+        return []
+
+    events: list[dict[str, Any]] = []
+    for entry in payload.get("entry") or []:
+        fb_page_id = str(entry.get("id") or "").strip()
+        if not fb_page_id:
+            continue
+        for change in entry.get("changes") or []:
+            if change.get("field") != "feed":
+                continue
+            val = change.get("value") or {}
+            if val.get("item") != "comment":
+                continue
+            verb = str(val.get("verb") or "add").lower()
+            comment_id = str(val.get("comment_id") or "").strip()
+            if not comment_id:
+                continue
+
+            sender_obj = val.get("from") if isinstance(val.get("from"), dict) else {}
+            sender_id = str(sender_obj.get("id") or val.get("sender_id") or "").strip() or None
+            sender_name = str(sender_obj.get("name") or val.get("sender_name") or "").strip() or None
+            message = str(val.get("message") or "")
+            created_raw = val.get("created_time")
+
+            key_raw = f"{fb_page_id}:{comment_id}:{verb}:{created_raw or ''}:{message}"
+            event_key = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()
+
+            events.append(
+                {
+                    "event_key": event_key,
+                    "fb_page_id": fb_page_id,
+                    "field": "feed",
+                    "verb": verb,
+                    "fb_comment_id": comment_id,
+                    "fb_post_id": str(val.get("post_id") or "").strip() or None,
+                    "parent_comment_id": str(val.get("parent_id") or "").strip() or None,
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
+                    "message": message,
+                    "comment_created_at": parse_timestamp(created_raw),
+                }
+            )
+    return events
+
+
+def match_reply_rule(
+    db: Session,
+    workspace_id: uuid.UUID,
+    facebook_page_id: uuid.UUID,
+    comment_text: str,
+) -> CommentReplyRule | None:
+    """Return the highest-priority enabled keyword rule matching comment_text (case-insensitive)."""
+    normalized = (comment_text or "").strip().lower()
+    if not normalized:
+        return None
+
+    rules = db.scalars(
+        select(CommentReplyRule)
+        .where(
+            CommentReplyRule.workspace_id == workspace_id,
+            CommentReplyRule.is_enabled.is_(True),
+            or_(
+                CommentReplyRule.facebook_page_id.is_(None),
+                CommentReplyRule.facebook_page_id == facebook_page_id,
+            ),
+        )
+        .order_by(CommentReplyRule.priority.desc(), CommentReplyRule.created_at.asc())
+    ).all()
+
+    for rule in rules:
+        kw = (rule.keyword or "").strip().lower()
+        if kw and kw in normalized:
+            return rule
+    return None
+
+
+def _record_reply_log(
+    db: Session,
+    *,
+    comment: Comment,
+    status: str,
+    rule_used: str | None = None,
+    meta_reply_id: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    db.add(
+        ReplyLog(
+            workspace_id=comment.workspace_id,
+            facebook_page_id=comment.facebook_page_id,
+            comment_id=comment.id,
+            platform="comment",
+            customer_name=comment.customer_name,
+            original_text=comment.comment_text,
+            generated_reply=comment.reply_text,
+            rule_used=rule_used,
+            meta_reply_id=meta_reply_id,
+            status=status,
+            error_message=error_message,
+        )
+    )
+
+
+def _send_reply_for_comment(
+    db: Session,
+    page: FacebookPage,
+    comment: Comment,
+    reply_text: str,
+    *,
+    mode: str,
+    rule_id: uuid.UUID | None = None,
+    rule_name: str | None = None,
+) -> Comment:
+    """Decrypt Page token inside backend, send Graph API reply, persist state & ReplyLog."""
+    now = datetime.now(timezone.utc)
+    if not page.encrypted_page_access_token:
+        comment.reply_status = "failed"
+        comment.error_message = "Page authorization is missing. Please reconnect Facebook."
+        comment.processed_at = now
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="failed",
+            rule_used=rule_name,
+            error_message=comment.error_message,
+        )
+        db.commit()
+        return comment
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+    except TokenEncryptionError:
+        comment.reply_status = "failed"
+        comment.error_message = "Stored Page authorization could not be decrypted."
+        comment.processed_at = now
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="failed",
+            rule_used=rule_name,
+            error_message=comment.error_message,
+        )
+        db.commit()
+        return comment
+
+    # Transition to processing before external call to reduce duplicate risk
+    comment.reply_status = "processing"
+    comment.reply_mode = mode
+    comment.matched_rule_id = rule_id
+    comment.matched_rule_name = rule_name
+    comment.reply_text = reply_text.strip()
+    db.commit()
+
+    try:
+        res = reply_to_comment(comment.fb_comment_id, token, comment.reply_text)
+        comment.reply_status = "replied"
+        comment.meta_reply_id = res.get("id")
+        comment.error_message = None
+        comment.processed_at = datetime.now(timezone.utc)
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="replied",
+            rule_used=rule_name,
+            meta_reply_id=comment.meta_reply_id,
+        )
+        db.commit()
+        return comment
+    except MetaGraphError as exc:
+        comment.reply_status = "failed"
+        comment.error_message = str(exc)
+        comment.processed_at = datetime.now(timezone.utc)
+        if exc.category == "temporary_error":
+            comment.retry_count = (comment.retry_count or 0) + 1
+        elif exc.category == "needs_reauth":
+            page.connection_status = "needs_reauthorization"
+            page.token_is_valid = False
+            page.automation_enabled = False
+            page.last_error = "Facebook authorization expired or was revoked. Please reconnect."
+        elif exc.category == "permission_missing":
+            page.connection_status = "permission_missing"
+            page.automation_enabled = False
+            page.last_error = "Required Facebook permissions are missing. Please reconnect."
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="failed",
+            rule_used=rule_name,
+            error_message=comment.error_message,
+        )
+        db.commit()
+        return comment
+
+
+def process_comment_event(db: Session, event_data: dict[str, Any]) -> Comment | None:
+    """Process one parsed Page feed comment event safely with full idempotency and isolation."""
+    now = datetime.now(timezone.utc)
+    fb_page_id = event_data["fb_page_id"]
+    fb_comment_id = event_data["fb_comment_id"]
+    verb = event_data.get("verb") or "add"
+
+    # Match strictly to an existing connected Page in DB (never trust arbitrary Page IDs)
+    page = db.scalar(
+        select(FacebookPage).where(
+            FacebookPage.fb_page_id == fb_page_id,
+            FacebookPage.is_connected.is_(True),
+        )
+    )
+    if page is None:
+        logger.info("Ignoring webhook event for unknown/disconnected page %s", fb_page_id)
+        return None
+
+    existing = db.scalar(select(Comment).where(Comment.fb_comment_id == fb_comment_id))
+
+    if verb == "remove":
+        if existing is not None:
+            existing.is_deleted = True
+            existing.event_type = "remove"
+            if existing.reply_status in {"pending", "failed"}:
+                existing.reply_status = "skipped"
+                existing.error_message = "Comment was deleted on Facebook."
+            existing.processed_at = now
+            db.commit()
+        return existing
+
+    if verb == "edited":
+        if existing is not None:
+            if event_data.get("message"):
+                existing.comment_text = event_data["message"]
+            existing.event_type = "edited"
+            db.commit()
+            return existing
+        # If unseen comment edit arrives, record safely as skipped rather than replying unexpectedly
+        comment = Comment(
+            workspace_id=page.workspace_id,
+            facebook_page_id=page.id,
+            fb_comment_id=fb_comment_id,
+            fb_post_id=event_data.get("fb_post_id"),
+            parent_comment_id=event_data.get("parent_comment_id"),
+            sender_id=event_data.get("sender_id"),
+            customer_name=event_data.get("sender_name") or "Facebook User",
+            comment_text=event_data.get("message") or "",
+            event_type="edited",
+            comment_created_at=event_data.get("comment_created_at"),
+            received_at=now,
+            reply_status="skipped",
+            reply_mode="auto",
+            error_message="Skipped edit event for previously unseen comment.",
+            processed_at=now,
+        )
+        db.add(comment)
+        db.commit()
+        return comment
+
+    if verb != "add":
+        return None
+
+    # Duplicate comment protection
+    if existing is not None:
+        return existing
+
+    # Prevent replying to our own automated replies (infinite loop protection)
+    own_reply_match = db.scalar(
+        select(Comment.id).where(Comment.meta_reply_id == fb_comment_id)
+    )
+    if own_reply_match is not None:
+        return None
+
+    # Fetch missing message / sender info from Meta if absent
+    message = event_data.get("message") or ""
+    sender_id = event_data.get("sender_id")
+    sender_name = event_data.get("sender_name")
+    parent_id = event_data.get("parent_comment_id")
+    comment_created_at = event_data.get("comment_created_at")
+
+    if (not message or not sender_id) and page.encrypted_page_access_token:
+        try:
+            tok = decrypt_token(page.encrypted_page_access_token)
+            details = fetch_comment_details(fb_comment_id, tok)
+            message = message or details.get("message") or ""
+            sender_id = sender_id or details.get("sender_id")
+            sender_name = sender_name or details.get("sender_name")
+            parent_id = parent_id or details.get("parent_comment_id")
+            if comment_created_at is None:
+                comment_created_at = parse_timestamp(details.get("created_time"))
+        except (TokenEncryptionError, MetaGraphError) as exc:
+            logger.warning("Could not enrich comment %s: %s", fb_comment_id, exc)
+
+    comment = Comment(
+        workspace_id=page.workspace_id,
+        facebook_page_id=page.id,
+        fb_comment_id=fb_comment_id,
+        fb_post_id=event_data.get("fb_post_id"),
+        parent_comment_id=parent_id,
+        sender_id=sender_id,
+        customer_name=sender_name or "Facebook User",
+        comment_text=message,
+        event_type="add",
+        comment_created_at=comment_created_at,
+        received_at=now,
+        reply_status="pending",
+        reply_mode="auto",
+    )
+    db.add(comment)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return db.scalar(select(Comment).where(Comment.fb_comment_id == fb_comment_id))
+
+    # Never reply to Page's own comments
+    if sender_id and sender_id == page.fb_page_id:
+        comment.reply_status = "skipped"
+        comment.error_message = "Ignored comment created by the Page itself."
+        comment.processed_at = now
+        db.commit()
+        return comment
+
+    if not message.strip():
+        comment.reply_status = "skipped"
+        comment.error_message = "Comment has no text content."
+        comment.processed_at = now
+        db.commit()
+        return comment
+
+    reply_setting = db.scalar(
+        select(ReplySetting).where(ReplySetting.workspace_id == page.workspace_id)
+    )
+    if reply_setting is not None and not reply_setting.comment_auto_reply:
+        comment.reply_status = "skipped"
+        comment.error_message = "Global comment auto-reply is disabled."
+        comment.processed_at = now
+        db.commit()
+        return comment
+
+    if not page.automation_enabled:
+        comment.reply_status = "skipped"
+        comment.error_message = "Automation is disabled for this Facebook Page."
+        comment.processed_at = now
+        db.commit()
+        return comment
+
+    is_ready, blockers = check_page_automation_readiness(page)
+    if not is_ready:
+        comment.reply_status = "skipped"
+        comment.error_message = " ".join(blockers)
+        comment.processed_at = now
+        db.commit()
+        return comment
+
+    matched_rule = match_reply_rule(db, page.workspace_id, page.id, message)
+    if matched_rule is not None:
+        return _send_reply_for_comment(
+            db,
+            page,
+            comment,
+            matched_rule.reply_text,
+            mode="auto",
+            rule_id=matched_rule.id,
+            rule_name=matched_rule.name,
+        )
+
+    default_reply = (reply_setting.default_comment_reply or "").strip() if reply_setting else ""
+    if default_reply:
+        return _send_reply_for_comment(
+            db,
+            page,
+            comment,
+            default_reply,
+            mode="auto",
+            rule_id=None,
+            rule_name="Default Reply",
+        )
+
+    comment.reply_status = "skipped"
+    comment.error_message = "No matching keyword rule or default reply configured."
+    comment.processed_at = now
+    db.commit()
+    return comment
+
+
+def send_manual_comment_reply(
+    db: Session,
+    page: FacebookPage,
+    comment: Comment,
+    message: str,
+) -> Comment:
+    """Send a manual reply from the Comment Manager through Meta Graph API."""
+    if comment.is_deleted:
+        raise ValueError("Cannot reply to a deleted comment.")
+    return _send_reply_for_comment(
+        db,
+        page,
+        comment,
+        message,
+        mode="manual",
+        rule_id=None,
+        rule_name="Manual Reply",
+    )
+
+
+def retry_failed_comment(db: Session, page: FacebookPage, comment: Comment) -> Comment:
+    """Retry sending a reply for a previously failed comment using saved reply or rules."""
+    if comment.is_deleted:
+        raise ValueError("Cannot retry a deleted comment.")
+    if comment.reply_status == "replied":
+        return comment
+
+    text = (comment.reply_text or "").strip()
+    rule_id = comment.matched_rule_id
+    rule_name = comment.matched_rule_name
+    if not text:
+        matched = match_reply_rule(db, page.workspace_id, page.id, comment.comment_text)
+        if matched is not None:
+            text = matched.reply_text
+            rule_id = matched.id
+            rule_name = matched.name
+        else:
+            setting = db.scalar(
+                select(ReplySetting).where(ReplySetting.workspace_id == page.workspace_id)
+            )
+            text = (setting.default_comment_reply or "").strip() if setting else ""
+            rule_name = "Default Reply" if text else None
+
+    if not text:
+        raise ValueError("No reply text available. Configure a rule or default reply first.")
+
+    return _send_reply_for_comment(
+        db,
+        page,
+        comment,
+        text,
+        mode=comment.reply_mode or "auto",
+        rule_id=rule_id,
+        rule_name=rule_name,
+    )
+
+
+def process_stored_webhook_event(webhook_event_id: uuid.UUID) -> None:
+    """Background worker entrypoint that processes a stored MetaWebhookEvent safely."""
+    if SessionLocal is None:
+        return
+    with SessionLocal() as db:
+        ev = db.scalar(select(MetaWebhookEvent).where(MetaWebhookEvent.id == webhook_event_id))
+        if ev is None or ev.status == "processed":
+            return
+        ev.status = "processing"
+        db.commit()
+        try:
+            event_data = json.loads(ev.payload_json)
+            if event_data.get("comment_created_at"):
+                event_data["comment_created_at"] = parse_timestamp(event_data["comment_created_at"])
+            result = process_comment_event(db, event_data)
+            ev.status = "processed" if result is not None else "ignored"
+            ev.processed_at = datetime.now(timezone.utc)
+            ev.error_message = None
+            db.commit()
+        except Exception as exc:
+            logger.exception("Failed processing webhook event %s", webhook_event_id)
+            ev.status = "failed"
+            ev.error_message = str(exc)
+            ev.processed_at = datetime.now(timezone.utc)
+            db.commit()

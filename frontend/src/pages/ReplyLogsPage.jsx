@@ -1,0 +1,242 @@
+import { useState } from 'react'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { motion } from 'motion/react'
+import { FileText, RefreshCw } from 'lucide-react'
+import EmptyState from '../components/EmptyState'
+import PageHeader from '../components/PageHeader'
+import StatusBadge from '../components/StatusBadge'
+import { TableSkeleton } from '../components/TableSkeleton'
+import { useAuth } from '../hooks/useAuth'
+import { STALE_TIME } from '../lib/queryClient'
+import { automationApi } from '../services/automationApi'
+import { pagesApi } from '../services/pagesApi'
+import { fadeUpItem, staggerContainer } from '../utils/motion'
+
+const PAGE_SIZE = 20
+
+function formatDateTime(iso) {
+  if (!iso) return ''
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return ''
+  return dt.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+export default function ReplyLogsPage() {
+  const { user } = useAuth()
+  const [selectedPage, setSelectedPage] = useState('all')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [pageNum, setPageNum] = useState(1)
+
+  const pagesQuery = useQuery({
+    queryKey: ['customer', user?.id, 'pages'],
+    queryFn: ({ signal }) => pagesApi.listConnected({ signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const queryParams = {
+    page: pageNum,
+    page_size: PAGE_SIZE,
+    ...(selectedPage !== 'all' ? { page_id: selectedPage } : {}),
+    ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
+  }
+
+  const logsQuery = useQuery({
+    queryKey: ['customer', user?.id, 'reply-logs', queryParams],
+    queryFn: ({ signal }) => automationApi.listLogs(queryParams, { signal }),
+    staleTime: STALE_TIME.REALTIME,
+    placeholderData: keepPreviousData,
+  })
+
+  const pages = pagesQuery.data?.items || []
+  const logs = logsQuery.data?.items || []
+  const total = logsQuery.data?.total || 0
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+
+  return (
+    <div>
+      <PageHeader
+        title="Reply History"
+        subtitle="Audit trail of real automated and manual Facebook comment replies."
+        action={
+          <button
+            type="button"
+            disabled={logsQuery.isFetching}
+            onClick={() => logsQuery.refetch()}
+            className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${logsQuery.isFetching ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        }
+      />
+
+      <div className="mj-surface mb-4 flex flex-wrap gap-3 rounded-xl p-3">
+        <select
+          value={selectedPage}
+          onChange={(e) => {
+            setSelectedPage(e.target.value)
+            setPageNum(1)
+          }}
+          aria-label="Filter by Facebook page"
+          className="mj-input rounded-lg px-3 py-1.5 text-sm"
+        >
+          <option value="all">All Facebook Pages</option>
+          {pages.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={statusFilter}
+          onChange={(e) => {
+            setStatusFilter(e.target.value)
+            setPageNum(1)
+          }}
+          aria-label="Filter by log status"
+          className="mj-input rounded-lg px-3 py-1.5 text-sm"
+        >
+          <option value="all">All Statuses</option>
+          <option value="replied">Replied</option>
+          <option value="failed">Failed</option>
+        </select>
+      </div>
+
+      {logsQuery.isLoading && !logsQuery.data ? (
+        <TableSkeleton rows={4} columns={5} />
+      ) : logsQuery.isError ? (
+        <div className="mj-surface rounded-xl p-6 text-center space-y-3">
+          <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
+            Unable to load reply logs.
+          </p>
+          <button
+            type="button"
+            onClick={() => logsQuery.refetch()}
+            className="mj-btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+          >
+            Try Again
+          </button>
+        </div>
+      ) : logs.length === 0 ? (
+        <EmptyState
+          icon={FileText}
+          title="No reply logs yet"
+          description="Reply logs will appear here once comments are processed."
+        />
+      ) : (
+        <div className="space-y-3">
+          <div className="mj-surface overflow-x-auto rounded-xl">
+            <table
+              className="min-w-full divide-y text-left text-sm"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <thead
+                className="text-[11px] font-semibold uppercase tracking-wider"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                <tr>
+                  <th className="px-4 py-3">Page</th>
+                  <th className="px-4 py-3">Original Comment</th>
+                  <th className="px-4 py-3">Reply</th>
+                  <th className="px-4 py-3">Rule</th>
+                  <th className="px-4 py-3">Time</th>
+                  <th className="px-4 py-3">Status</th>
+                </tr>
+              </thead>
+              <motion.tbody
+                variants={staggerContainer}
+                initial="initial"
+                animate="animate"
+                className="divide-y"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {logs.map((log) => (
+                  <motion.tr
+                    key={log.id}
+                    variants={fadeUpItem}
+                    className="align-top transition-colors"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <td
+                      className="whitespace-nowrap px-4 py-3 text-xs font-medium"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {log.page_name || '—'}
+                    </td>
+                    <td
+                      className="max-w-xs px-4 py-3 text-xs"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {log.original_text}
+                    </td>
+                    <td
+                      className="max-w-xs px-4 py-3 text-xs"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      <div>{log.generated_reply || '—'}</div>
+                      {log.error_message && (
+                        <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          Error: {log.error_message}
+                        </p>
+                      )}
+                    </td>
+                    <td
+                      className="whitespace-nowrap px-4 py-3 text-xs"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {log.rule_used || '—'}
+                    </td>
+                    <td
+                      className="whitespace-nowrap px-4 py-3 text-xs"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {formatDateTime(log.created_at)}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3">
+                      <StatusBadge status={log.status} />
+                    </td>
+                  </motion.tr>
+                ))}
+              </motion.tbody>
+            </table>
+          </div>
+
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-muted)' }}>
+              <span>
+                Page {pageNum} of {totalPages} ({total} total)
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={pageNum <= 1}
+                  onClick={() => setPageNum((p) => Math.max(1, p - 1))}
+                  className="mj-btn-secondary rounded-lg px-3 py-1 cursor-pointer disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={pageNum >= totalPages}
+                  onClick={() => setPageNum((p) => Math.min(totalPages, p + 1))}
+                  className="mj-btn-secondary rounded-lg px-3 py-1 cursor-pointer disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
