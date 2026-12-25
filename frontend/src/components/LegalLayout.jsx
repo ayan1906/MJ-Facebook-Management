@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import { motion } from 'motion/react'
+import MjLogo from './MjLogo'
 import ThemeToggle from './ThemeToggle'
 import { pageVariants } from '../utils/motion'
 
@@ -20,15 +21,7 @@ export default function LegalLayout({ title, subtitle, updatedAt, children }) {
       >
         <div className="mx-auto flex h-14 max-w-4xl items-center justify-between px-4 sm:px-6">
           <Link to="/" className="flex items-center gap-2.5">
-            <div
-              className="flex h-7 w-7 items-center justify-center rounded-md text-xs font-bold tracking-tight"
-              style={{
-                backgroundColor: 'var(--bg-inverse)',
-                color: 'var(--text-inverse)',
-              }}
-            >
-              MJ
-            </div>
+            <MjLogo size={32} />
             <span className="text-sm font-semibold tracking-tight">MJ</span>
           </Link>
 

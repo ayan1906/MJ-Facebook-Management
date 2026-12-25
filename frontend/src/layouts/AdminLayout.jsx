@@ -28,6 +28,7 @@ import {
   UserX,
   X,
 } from 'lucide-react'
+import MjLogo from '../components/MjLogo'
 import PageTransition from '../components/PageTransition'
 import ThemeToggle from '../components/ThemeToggle'
 import Tooltip from '../components/Tooltip'
@@ -101,15 +102,7 @@ const ADMIN_NAV_GROUPS = [
 function AdminWordmark({ collapsed = false }) {
   return (
     <div className="flex items-center gap-2.5 min-w-0">
-      <div
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-bold tracking-tight"
-        style={{
-          backgroundColor: 'var(--bg-inverse)',
-          color: 'var(--text-inverse)',
-        }}
-      >
-        MJ
-      </div>
+      <MjLogo size={32} />
       {!collapsed && (
         <span
           className="truncate text-sm font-semibold tracking-tight"

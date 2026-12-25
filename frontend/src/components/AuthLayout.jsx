@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import { motion } from 'motion/react'
+import MjLogo from './MjLogo'
 import ThemeToggle from './ThemeToggle'
 import { pageVariants } from '../utils/motion'
 
@@ -11,15 +12,7 @@ export default function AuthLayout({ title, subtitle, children }) {
     >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2.5">
-          <div
-            className="flex h-7 w-7 items-center justify-center rounded-md text-xs font-bold tracking-tight"
-            style={{
-              backgroundColor: 'var(--bg-inverse)',
-              color: 'var(--text-inverse)',
-            }}
-          >
-            MJ
-          </div>
+          <MjLogo size={32} />
           <span className="text-sm font-semibold tracking-tight">MJ</span>
         </div>
         <ThemeToggle />

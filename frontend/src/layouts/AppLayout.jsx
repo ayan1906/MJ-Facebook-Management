@@ -18,6 +18,7 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react'
+import MjLogo from '../components/MjLogo'
 import PageTransition from '../components/PageTransition'
 import ThemeToggle from '../components/ThemeToggle'
 import Tooltip from '../components/Tooltip'
@@ -55,15 +56,7 @@ const NAV_GROUPS = [
 function MjWordmark({ collapsed = false }) {
   return (
     <div className="flex items-center gap-2.5 min-w-0">
-      <div
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-bold tracking-tight"
-        style={{
-          backgroundColor: 'var(--bg-inverse)',
-          color: 'var(--text-inverse)',
-        }}
-      >
-        MJ
-      </div>
+      <MjLogo size={32} />
       {!collapsed && (
         <span
           className="truncate text-sm font-semibold tracking-tight"
@@ -269,30 +262,14 @@ function SidebarContent({ collapsed = false, onToggleCollapse, onNavigate, isMob
       <div className="border-t p-3" style={{ borderColor: 'var(--border-subtle)' }}>
         {collapsed ? (
           <Tooltip label={`MJ ${APP_VERSION}`} enabled>
-            <div
-              className="mx-auto flex h-8 w-8 items-center justify-center rounded-md text-[11px] font-bold"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              MJ
+            <div className="mx-auto flex items-center justify-center">
+              <MjLogo size={32} />
             </div>
           </Tooltip>
         ) : (
           <div className="flex items-center justify-between px-1">
             <div className="flex items-center gap-2">
-              <span
-                className="flex h-6 w-6 items-center justify-center rounded text-[10px] font-bold"
-                style={{
-                  backgroundColor: 'var(--bg-surface-elevated)',
-                  border: '1px solid var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                MJ
-              </span>
+              <MjLogo size={24} className="rounded" />
               <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                 MJ Platform
               </span>
