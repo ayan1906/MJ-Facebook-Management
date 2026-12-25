@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     meta_comment_sync_post_limit: int = 10
     meta_comment_sync_comment_limit: int = 25
     meta_messenger_sync_enabled: bool = True
-    meta_messenger_sync_interval_seconds: int = 60
+    meta_messenger_sync_interval_seconds: int = 20
     meta_messenger_sync_conv_limit: int = 15
     meta_messenger_sync_message_limit: int = 10
 

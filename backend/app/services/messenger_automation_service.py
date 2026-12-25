@@ -1133,7 +1133,7 @@ async def messenger_sync_monitor_loop(stop_event) -> None:
     """Lightweight asyncio loop syncing real Messenger messages periodically."""
     import asyncio
 
-    interval = max(30, get_settings().meta_messenger_sync_interval_seconds)
+    interval = max(15, get_settings().meta_messenger_sync_interval_seconds)
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=15)
     except asyncio.TimeoutError:
