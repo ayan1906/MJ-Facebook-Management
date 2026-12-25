@@ -21,6 +21,13 @@ export const pagesApi = {
       .patch(`/api/v1/pages/${pageId}/automation`, { automation_enabled: automationEnabled })
       .then((r) => r.data),
 
+  toggleMessengerAutomation: (pageId, messengerAutomationEnabled) =>
+    apiClient
+      .patch(`/api/v1/pages/${pageId}/messenger-automation`, {
+        messenger_automation_enabled: messengerAutomationEnabled,
+      })
+      .then((r) => r.data),
+
   syncPage: (pageId) =>
     apiClient.post(`/api/v1/pages/${pageId}/sync`).then((r) => r.data),
 

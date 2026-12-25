@@ -5,6 +5,7 @@ from app.models.comment_reply_rule import CommentReplyRule
 from app.models.facebook_page import FacebookPage
 from app.models.knowledge import KnowledgeItem
 from app.models.messenger import MessengerConversation, MessengerMessage
+from app.models.messenger_reply_rule import MessengerReplyRule
 from app.models.meta_oauth import MetaOAuthSession
 from app.models.plan import Plan
 from app.models.platform_setting import PlatformSetting
@@ -24,6 +25,7 @@ __all__ = [
     "CommentReplyRule",
     "MessengerConversation",
     "MessengerMessage",
+    "MessengerReplyRule",
     "ReplyLog",
     "KnowledgeItem",
     "ReplySetting",

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   Bell,
@@ -22,7 +23,8 @@ import MjLogo from '../components/MjLogo'
 import PageTransition from '../components/PageTransition'
 import ThemeToggle from '../components/ThemeToggle'
 import Tooltip from '../components/Tooltip'
-import { demoComments, demoConversations } from '../data/demoData'
+import { STALE_TIME } from '../lib/queryClient'
+import { automationApi } from '../services/automationApi'
 import { useAuth } from '../hooks/useAuth'
 import { EASE_SMOOTH, TRANSITION_FAST, modalContentVariants } from '../utils/motion'
 
@@ -70,10 +72,25 @@ function MjWordmark({ collapsed = false }) {
 }
 
 function NotificationBell() {
+  const { user } = useAuth()
   const [open, setOpen] = useState(false)
-  const failedComments = demoComments.filter((c) => c.status === 'failed').length
-  const failedMessenger = demoConversations.filter((c) => c.status === 'failed').length
-  const totalAlerts = failedComments + failedMessenger
+
+  const alertsQuery = useQuery({
+    queryKey: ['customer', user?.id, 'alerts'],
+    queryFn: ({ signal }) => automationApi.getAlerts({ signal }),
+    enabled: Boolean(user?.id),
+    staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  })
+
+  const alerts = alertsQuery.data || {}
+  const failedComments = Number(alerts.failed_comments || 0)
+  const failedMessages = Number(alerts.failed_messages || 0)
+  const reauthPages = Number(alerts.reauth_pages || 0)
+  const unreadMessages = Number(alerts.unread_messages || 0)
+  const totalAlerts = Number(alerts.total_alerts || 0)
+  const hasIndicator = totalAlerts > 0 || unreadMessages > 0
 
   return (
     <div className="relative">
@@ -86,7 +103,7 @@ function NotificationBell() {
         className="mj-btn-secondary relative flex h-8 w-8 items-center justify-center rounded-lg cursor-pointer"
       >
         <Bell className="h-3.5 w-3.5" />
-        {totalAlerts > 0 && (
+        {hasIndicator && (
           <span
             className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full"
             style={{ backgroundColor: 'var(--text-primary)' }}
@@ -114,11 +131,27 @@ function NotificationBell() {
                   Notifications
                 </span>
                 <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {totalAlerts} alerts
+                  {alertsQuery.isLoading ? 'Loading...' : `${totalAlerts} alerts`}
                 </span>
               </div>
 
               <div className="mt-2 space-y-1.5">
+                {reauthPages > 0 && (
+                  <Link
+                    to="/pages"
+                    onClick={() => setOpen(false)}
+                    className="block rounded-lg p-2 text-xs transition-colors hover:opacity-85"
+                    style={{ backgroundColor: 'var(--bg-subtle)' }}
+                  >
+                    <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {reauthPages} {reauthPages === 1 ? 'Page needs' : 'Pages need'} attention
+                    </p>
+                    <p className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Reconnect or check permissions
+                    </p>
+                  </Link>
+                )}
+
                 {failedComments > 0 && (
                   <Link
                     to="/comments?status=failed"
@@ -135,7 +168,7 @@ function NotificationBell() {
                   </Link>
                 )}
 
-                {failedMessenger > 0 && (
+                {failedMessages > 0 && (
                   <Link
                     to="/inbox"
                     onClick={() => setOpen(false)}
@@ -143,8 +176,8 @@ function NotificationBell() {
                     style={{ backgroundColor: 'var(--bg-subtle)' }}
                   >
                     <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                      {failedMessenger} failed Messenger{' '}
-                      {failedMessenger === 1 ? 'reply' : 'replies'}
+                      {failedMessages} failed Messenger{' '}
+                      {failedMessages === 1 ? 'reply' : 'replies'}
                     </p>
                     <p className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                       Open Messenger Inbox
@@ -152,9 +185,32 @@ function NotificationBell() {
                   </Link>
                 )}
 
-                {totalAlerts === 0 && (
+                {unreadMessages > 0 && (
+                  <Link
+                    to="/inbox"
+                    onClick={() => setOpen(false)}
+                    className="block rounded-lg p-2 text-xs transition-colors hover:opacity-85"
+                    style={{ backgroundColor: 'var(--bg-subtle)' }}
+                  >
+                    <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {unreadMessages} unread Messenger{' '}
+                      {unreadMessages === 1 ? 'message' : 'messages'}
+                    </p>
+                    <p className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Open Messenger Inbox
+                    </p>
+                  </Link>
+                )}
+
+                {!alertsQuery.isLoading && !alertsQuery.isError && !hasIndicator && (
                   <p className="py-3 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
                     No new notifications.
+                  </p>
+                )}
+
+                {alertsQuery.isError && (
+                  <p className="py-3 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                    Unable to load alerts.
                   </p>
                 )}
               </div>

@@ -555,7 +555,7 @@ export default function FacebookPagesPage() {
                   <div className="space-y-3 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                        Webhook (feed)
+                        Webhooks ({page.webhook_subscribed_fields?.length ? page.webhook_subscribed_fields.join(', ') : 'none'})
                       </span>
                       <div className="flex items-center gap-1.5">
                         <StatusBadge

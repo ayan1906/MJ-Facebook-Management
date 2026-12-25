@@ -30,6 +30,11 @@ class ReplyLog(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
         nullable=True,
     )
+    messenger_message_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("messenger_messages.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
     platform: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     customer_name: Mapped[str] = mapped_column(String(150), nullable=False)
     original_text: Mapped[str] = mapped_column(Text, nullable=False)

@@ -37,7 +37,7 @@ def list_reply_logs(
     if page_id is not None:
         stmt = stmt.where(ReplyLog.facebook_page_id == page_id)
     if platform and platform != "all":
-        stmt = stmt.where(ReplyLog.platform == platform)
+        stmt = stmt.where(func.lower(ReplyLog.platform) == platform.lower())
     if status_filter and status_filter != "all":
         stmt = stmt.where(ReplyLog.status == status_filter)
 

@@ -46,10 +46,10 @@ def get_automations_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         db.scalar(select(func.count(ReplyLog.id)).where(ReplyLog.status == "failed")) or 0
     )
     messages_processed = (
-        db.scalar(select(func.count(ReplyLog.id)).where(ReplyLog.platform == "Messenger")) or 0
+        db.scalar(select(func.count(ReplyLog.id)).where(func.lower(ReplyLog.platform) == "messenger")) or 0
     )
     comments_processed = (
-        db.scalar(select(func.count(ReplyLog.id)).where(ReplyLog.platform == "Comment")) or 0
+        db.scalar(select(func.count(ReplyLog.id)).where(func.lower(ReplyLog.platform) == "comment")) or 0
     )
 
     pages = (

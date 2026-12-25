@@ -108,7 +108,7 @@ def get_user_detail(user_id: uuid.UUID, db: Session = Depends(get_db)) -> dict[s
         db.scalar(
             select(func.count(ReplyLog.id)).where(
                 ReplyLog.workspace_id == user.workspace_id,
-                ReplyLog.platform == "Comment",
+                func.lower(ReplyLog.platform) == "comment",
             )
         )
         or 0
@@ -117,7 +117,7 @@ def get_user_detail(user_id: uuid.UUID, db: Session = Depends(get_db)) -> dict[s
         db.scalar(
             select(func.count(ReplyLog.id)).where(
                 ReplyLog.workspace_id == user.workspace_id,
-                ReplyLog.platform == "Messenger",
+                func.lower(ReplyLog.platform) == "messenger",
             )
         )
         or 0

@@ -14,13 +14,12 @@ router = APIRouter(prefix="/analytics", tags=["admin-analytics"])
 
 
 def _platform_analytics(db: Session, platform_name: str) -> dict[str, Any]:
-    total = (
-        db.scalar(select(func.count(ReplyLog.id)).where(ReplyLog.platform == platform_name)) or 0
-    )
+    plat_filter = func.lower(ReplyLog.platform) == platform_name.lower()
+    total = db.scalar(select(func.count(ReplyLog.id)).where(plat_filter)) or 0
     success = (
         db.scalar(
             select(func.count(ReplyLog.id)).where(
-                ReplyLog.platform == platform_name, ReplyLog.status == "success"
+                plat_filter, ReplyLog.status.in_(["replied", "success"])
             )
         )
         or 0
@@ -28,7 +27,7 @@ def _platform_analytics(db: Session, platform_name: str) -> dict[str, Any]:
     failed = (
         db.scalar(
             select(func.count(ReplyLog.id)).where(
-                ReplyLog.platform == platform_name, ReplyLog.status == "failed"
+                plat_filter, ReplyLog.status == "failed"
             )
         )
         or 0
@@ -37,7 +36,7 @@ def _platform_analytics(db: Session, platform_name: str) -> dict[str, Any]:
     day_col = func.date(ReplyLog.created_at)
     daily_rows = db.execute(
         select(day_col.label("day"), func.count(ReplyLog.id).label("count"))
-        .where(ReplyLog.platform == platform_name)
+        .where(plat_filter)
         .group_by(day_col)
         .order_by(day_col)
     ).all()
@@ -45,7 +44,7 @@ def _platform_analytics(db: Session, platform_name: str) -> dict[str, Any]:
     by_workspace = db.execute(
         select(Workspace.name, func.count(ReplyLog.id).label("count"))
         .join(Workspace, Workspace.id == ReplyLog.workspace_id)
-        .where(ReplyLog.platform == platform_name)
+        .where(plat_filter)
         .group_by(Workspace.id, Workspace.name)
         .order_by(func.count(ReplyLog.id).desc())
         .limit(10)

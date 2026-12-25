@@ -44,6 +44,12 @@ class FacebookPage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     available_page_tasks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_connected: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     automation_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    messenger_automation_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+        nullable=False,
+    )
     connected_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True),
         nullable=True,

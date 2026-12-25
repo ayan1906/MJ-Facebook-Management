@@ -20,6 +20,7 @@ _TRANSIENT_ERROR_CODES = {1, 2, 4, 17, 32, 341, 613}
 _REAUTH_ERROR_CODES = {190, 102}
 _REAUTH_SUBCODES = {458, 459, 460, 463, 464, 467, 490}
 _PERMISSION_ERROR_CODES = {10, 200, 294}
+_MESSAGING_WINDOW_SUBCODES = {2018278, 2018276, 2018109}
 
 
 class MetaGraphError(RuntimeError):
@@ -51,9 +52,11 @@ def _classify_meta_error(
     code: int | None,
     subcode: int | None,
 ) -> tuple[str, bool]:
-    """Classify Meta API errors accurately so transient/field bugs never expire tokens."""
+    """Classify Meta API errors accurately so transient/field/window bugs never expire tokens."""
     if code in _REAUTH_ERROR_CODES or subcode in _REAUTH_SUBCODES:
         return "needs_reauth", True
+    if code == 10 and subcode in _MESSAGING_WINDOW_SUBCODES:
+        return "outside_window", False
     if code in _PERMISSION_ERROR_CODES or (isinstance(code, int) and 200 <= code <= 299):
         return "permission_missing", False
     if code in _TRANSIENT_ERROR_CODES or status_code in {429, 500, 502, 503, 504}:
@@ -471,4 +474,66 @@ def reply_to_comment(
 
     data = _raise_for_meta_error(resp, "Failed to send comment reply to Facebook.")
     return {"id": str(data["id"])} if data.get("id") else {"id": None}
+
+
+def send_messenger_message(
+    fb_page_id: str,
+    page_access_token: str,
+    recipient_psid: str,
+    message_text: str,
+) -> dict[str, Any]:
+    """Send a Messenger text reply via official Graph API POST /{page-id}/messages.
+
+    Uses messaging_type='RESPONSE' (strictly for replies within the 24-hour standard window).
+    Does NOT blindly retry timeouts to avoid duplicate sent messages.
+    """
+    cleaned = (message_text or "").strip()
+    if not cleaned:
+        raise MetaGraphError("Message text cannot be empty.", category="invalid_request")
+    if not recipient_psid or not recipient_psid.strip():
+        raise MetaGraphError("Recipient PSID is missing.", category="invalid_request")
+
+    url = f"{_graph_base_url()}/{fb_page_id}/messages"
+    payload = {
+        "recipient": {"id": recipient_psid.strip()},
+        "messaging_type": "RESPONSE",
+        "message": {"text": cleaned},
+    }
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                url,
+                params={"access_token": page_access_token},
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        raise MetaGraphError(
+            "Temporary network error while sending Messenger reply to Meta.",
+            category="temporary_error",
+        ) from exc
+
+    data = _raise_for_meta_error(resp, "Failed to send Messenger reply via Meta.")
+    return {
+        "message_id": str(data["message_id"]) if data.get("message_id") else None,
+        "recipient_id": str(data["recipient_id"]) if data.get("recipient_id") else None,
+    }
+
+
+def fetch_messenger_user_profile(psid: str, page_access_token: str) -> dict[str, Any]:
+    """Best-effort lookup of Messenger user display name via Graph API."""
+    url = f"{_graph_base_url()}/{psid}"
+    data = _get_json_with_retry(
+        url,
+        {"fields": "first_name,last_name,name", "access_token": page_access_token},
+        "Failed to fetch Messenger user profile.",
+        retries=1,
+    )
+    full_name = (
+        data.get("name")
+        or " ".join(
+            part for part in [data.get("first_name"), data.get("last_name")] if part
+        ).strip()
+    )
+    return {"name": full_name or None}
+
 

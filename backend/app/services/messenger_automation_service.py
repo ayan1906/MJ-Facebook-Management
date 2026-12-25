@@ -1,0 +1,889 @@
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import logging
+from typing import Any
+import uuid
+
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.encryption import TokenEncryptionError, decrypt_token
+from app.database.session import SessionLocal
+from app.integrations.meta_graph import (
+    MetaGraphError,
+    fetch_messenger_user_profile,
+    get_page_webhook_subscriptions,
+    send_messenger_message,
+    subscribe_page_webhooks,
+)
+from app.models.facebook_page import FacebookPage
+from app.models.messenger import MessengerConversation, MessengerMessage
+from app.models.messenger_reply_rule import MessengerReplyRule
+from app.models.reply_log import ReplyLog
+from app.models.reply_setting import ReplySetting
+from app.models.webhook_event import MetaWebhookEvent
+
+logger = logging.getLogger(__name__)
+
+MESSENGER_REQUIRED_PERMISSIONS = [
+    "pages_show_list",
+    "pages_messaging",
+    "pages_manage_metadata",
+]
+
+MESSENGER_WEBHOOK_FIELDS = [
+    "messages",
+    "messaging_postbacks",
+    "message_deliveries",
+    "message_reads",
+]
+
+MESSAGING_WINDOW_HOURS = 24
+
+
+def _parse_ms_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and value > 0:
+        # Meta Messenger webhook timestamps are typically milliseconds since epoch
+        seconds = value / 1000.0 if value > 1e12 else value
+        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            iso = value.strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_preview(text: str, limit: int = 240) -> str:
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 3] + "..."
+
+
+def _sanitize_attachments(raw_attachments: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_attachments, list):
+        return []
+    safe: list[dict[str, Any]] = []
+    for att in raw_attachments[:10]:
+        if not isinstance(att, dict):
+            continue
+        payload = att.get("payload") if isinstance(att.get("payload"), dict) else {}
+        item: dict[str, Any] = {
+            "type": str(att.get("type") or "file"),
+        }
+        if isinstance(payload.get("url"), str):
+            item["url"] = payload["url"]
+        if isinstance(payload.get("title"), str):
+            item["title"] = payload["title"][:160]
+        safe.append(item)
+    return safe
+
+
+def check_page_messenger_readiness(page: FacebookPage) -> tuple[bool, list[str]]:
+    """Return (is_ready, blocker_messages) for enabling Messenger auto-reply on a Page."""
+    blockers: list[str] = []
+    if not page.is_connected or page.connection_status != "connected":
+        blockers.append("Facebook Page is not actively connected.")
+    if not page.encrypted_page_access_token or page.token_is_valid is False:
+        blockers.append("Valid Page access token is required.")
+
+    subscribed_fields = (
+        json.loads(page.webhook_subscribed_fields) if page.webhook_subscribed_fields else []
+    )
+    if not page.webhook_subscribed or "messages" not in subscribed_fields:
+        blockers.append("Page webhook subscription for 'messages' events is not active.")
+
+    granted = set(json.loads(page.granted_permissions) if page.granted_permissions else [])
+    missing = [p for p in MESSENGER_REQUIRED_PERMISSIONS if p not in granted]
+    if missing:
+        blockers.append(f"Missing required permissions: {', '.join(missing)}.")
+
+    return len(blockers) == 0, blockers
+
+
+def sync_page_all_webhook_subscriptions(
+    db: Session,
+    page: FacebookPage,
+    *,
+    include_messenger: bool = True,
+) -> tuple[FacebookPage, MetaGraphError | None]:
+    """Subscribe a Page to feed + Messenger webhook fields without breaking comment automation."""
+    now = datetime.now(timezone.utc)
+    if not page.encrypted_page_access_token:
+        page.webhook_subscribed = False
+        page.webhook_last_error = "Valid Page token is missing. Please reconnect Facebook."
+        db.commit()
+        return page, MetaGraphError(page.webhook_last_error, category="needs_reauth", is_auth_error=True)
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+    except TokenEncryptionError:
+        page.webhook_subscribed = False
+        page.webhook_last_error = "Stored Page authorization could not be decrypted."
+        db.commit()
+        return page, MetaGraphError(page.webhook_last_error, category="needs_reauth", is_auth_error=True)
+
+    requested_fields = ["feed"]
+    if include_messenger:
+        requested_fields.extend(MESSENGER_WEBHOOK_FIELDS)
+
+    try:
+        subscribe_page_webhooks(page.fb_page_id, token, fields=requested_fields)
+        fields = get_page_webhook_subscriptions(page.fb_page_id, token)
+        has_any = "feed" in fields or "messages" in fields
+        page.webhook_subscribed = has_any
+        page.webhook_subscribed_fields = json.dumps(fields)
+        page.webhook_subscribed_at = now if has_any else page.webhook_subscribed_at
+        if "feed" not in fields:
+            page.automation_enabled = False
+        if "messages" not in fields:
+            page.messenger_automation_enabled = False
+        missing_notes = []
+        if "feed" not in fields:
+            missing_notes.append("'feed'")
+        if include_messenger and "messages" not in fields:
+            missing_notes.append("'messages'")
+        page.webhook_last_error = (
+            f"Meta did not confirm subscription for: {', '.join(missing_notes)}."
+            if missing_notes
+            else None
+        )
+        db.commit()
+        return page, None
+    except MetaGraphError as exc:
+        page.webhook_last_error = str(exc)
+        if exc.category == "needs_reauth":
+            page.connection_status = "needs_reauthorization"
+            page.token_is_valid = False
+            page.automation_enabled = False
+            page.messenger_automation_enabled = False
+            page.webhook_subscribed = False
+        elif exc.category == "permission_missing":
+            page.connection_status = "permission_missing"
+            page.automation_enabled = False
+            page.messenger_automation_enabled = False
+            page.webhook_subscribed = False
+        db.commit()
+        return page, exc
+
+
+def is_within_messaging_window(
+    conversation: MessengerConversation,
+    now: datetime | None = None,
+) -> bool:
+    """Enforce Meta's 24-hour standard messaging window based ONLY on last customer event."""
+    if conversation.last_customer_message_at is None:
+        return False
+    ref_now = now or datetime.now(timezone.utc)
+    last_ts = conversation.last_customer_message_at
+    if last_ts.tzinfo is None:
+        last_ts = last_ts.replace(tzinfo=timezone.utc)
+    return (ref_now - last_ts) <= timedelta(hours=MESSAGING_WINDOW_HOURS)
+
+
+def parse_page_messaging_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract official Meta Messenger events from entry[].messaging[].
+
+    Strictly ignores message echoes (is_echo=True), Page self-messages, and feed comment events.
+    """
+    if str(payload.get("object") or "").lower() != "page":
+        return []
+
+    events: list[dict[str, Any]] = []
+    for entry in payload.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        fb_page_id = str(entry.get("id") or "").strip()
+        if not fb_page_id:
+            continue
+
+        for item in entry.get("messaging") or []:
+            if not isinstance(item, dict):
+                continue
+            sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+            recipient = item.get("recipient") if isinstance(item.get("recipient"), dict) else {}
+            sender_id = str(sender.get("id") or "").strip()
+            recipient_id = str(recipient.get("id") or "").strip()
+            raw_ts = item.get("timestamp")
+            event_dt = _parse_ms_timestamp(raw_ts)
+
+            # 1. Incoming message
+            if isinstance(item.get("message"), dict):
+                msg = item["message"]
+                # Always ignore echoes generated by our own Page
+                if msg.get("is_echo") is True or (sender_id and sender_id == fb_page_id):
+                    continue
+                if not sender_id:
+                    continue
+
+                mid = str(msg.get("mid") or "").strip()
+                text = str(msg.get("text") or "")
+                attachments = _sanitize_attachments(msg.get("attachments"))
+                quick_reply = (
+                    msg.get("quick_reply") if isinstance(msg.get("quick_reply"), dict) else {}
+                )
+                postback_payload = (
+                    str(quick_reply.get("payload")).strip()
+                    if quick_reply.get("payload")
+                    else None
+                )
+                if not text and not attachments and not postback_payload:
+                    continue
+
+                msg_type = "text" if text else ("postback" if postback_payload else "attachment")
+                key_raw = f"msg:{fb_page_id}:{mid or f'{sender_id}:{raw_ts}:{len(text)}'}"
+                event_key = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()
+
+                events.append(
+                    {
+                        "event_key": event_key,
+                        "fb_page_id": fb_page_id,
+                        "field": "messages",
+                        "verb": "message",
+                        "psid": sender_id,
+                        "recipient_id": recipient_id or fb_page_id,
+                        "meta_message_id": mid or None,
+                        "message_type": msg_type,
+                        "text": text,
+                        "postback_payload": postback_payload,
+                        "attachments": attachments,
+                        "event_timestamp": event_dt,
+                    }
+                )
+                continue
+
+            # 2. Messaging postback (button / Get Started / persistent menu)
+            if isinstance(item.get("postback"), dict):
+                pb = item["postback"]
+                if not sender_id or sender_id == fb_page_id:
+                    continue
+                pb_payload = str(pb.get("payload") or "").strip()
+                pb_title = str(pb.get("title") or "").strip()
+                pb_mid = str(pb.get("mid") or "").strip()
+                if not pb_payload and not pb_title:
+                    continue
+
+                key_raw = f"pb:{fb_page_id}:{pb_mid or f'{sender_id}:{raw_ts}:{pb_payload}'}"
+                event_key = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()
+
+                events.append(
+                    {
+                        "event_key": event_key,
+                        "fb_page_id": fb_page_id,
+                        "field": "messaging_postbacks",
+                        "verb": "postback",
+                        "psid": sender_id,
+                        "recipient_id": recipient_id or fb_page_id,
+                        "meta_message_id": pb_mid or None,
+                        "message_type": "postback",
+                        "text": pb_title or pb_payload,
+                        "postback_payload": pb_payload or None,
+                        "attachments": [],
+                        "event_timestamp": event_dt,
+                    }
+                )
+                continue
+
+            # 3. Read receipt watermark
+            if isinstance(item.get("read"), dict) and sender_id and sender_id != fb_page_id:
+                watermark = item["read"].get("watermark")
+                if isinstance(watermark, (int, float)):
+                    wm = int(watermark)
+                    key_raw = f"read:{fb_page_id}:{sender_id}:{wm}"
+                    events.append(
+                        {
+                            "event_key": hashlib.sha256(key_raw.encode("utf-8")).hexdigest(),
+                            "fb_page_id": fb_page_id,
+                            "field": "message_reads",
+                            "verb": "read",
+                            "psid": sender_id,
+                            "recipient_id": recipient_id or fb_page_id,
+                            "watermark": wm,
+                            "event_timestamp": event_dt,
+                        }
+                    )
+                continue
+
+            # 4. Delivery receipt watermark
+            if isinstance(item.get("delivery"), dict) and sender_id and sender_id != fb_page_id:
+                watermark = item["delivery"].get("watermark")
+                if isinstance(watermark, (int, float)):
+                    wm = int(watermark)
+                    key_raw = f"deliv:{fb_page_id}:{sender_id}:{wm}"
+                    events.append(
+                        {
+                            "event_key": hashlib.sha256(key_raw.encode("utf-8")).hexdigest(),
+                            "fb_page_id": fb_page_id,
+                            "field": "message_deliveries",
+                            "verb": "delivery",
+                            "psid": sender_id,
+                            "recipient_id": recipient_id or fb_page_id,
+                            "watermark": wm,
+                            "event_timestamp": event_dt,
+                        }
+                    )
+
+    return events
+
+
+def match_messenger_rule(
+    db: Session,
+    workspace_id: uuid.UUID,
+    facebook_page_id: uuid.UUID,
+    message_text: str,
+    postback_payload: str | None = None,
+) -> MessengerReplyRule | None:
+    """Return the highest-priority enabled Messenger rule matching text or postback payload."""
+    normalized_text = " ".join((message_text or "").split()).lower()
+    normalized_payload = (postback_payload or "").strip().lower()
+    if not normalized_text and not normalized_payload:
+        return None
+
+    rules = db.scalars(
+        select(MessengerReplyRule)
+        .where(
+            MessengerReplyRule.workspace_id == workspace_id,
+            MessengerReplyRule.is_enabled.is_(True),
+            or_(
+                MessengerReplyRule.facebook_page_id.is_(None),
+                MessengerReplyRule.facebook_page_id == facebook_page_id,
+            ),
+        )
+        .order_by(MessengerReplyRule.priority.desc(), MessengerReplyRule.created_at.asc())
+    ).all()
+
+    for rule in rules:
+        kw = " ".join((rule.keyword or "").split()).lower()
+        if not kw:
+            continue
+        match_type = (rule.match_type or "contains").lower()
+        if match_type == "exact":
+            if (normalized_payload and normalized_payload == kw) or (
+                normalized_text and normalized_text == kw
+            ):
+                return rule
+        elif match_type == "postback":
+            if normalized_payload and normalized_payload == kw:
+                return rule
+        else:
+            if (normalized_text and kw in normalized_text) or (
+                normalized_payload and kw == normalized_payload
+            ):
+                return rule
+    return None
+
+
+def _get_or_create_conversation(
+    db: Session,
+    page: FacebookPage,
+    psid: str,
+    *,
+    enrich_profile: bool = True,
+) -> MessengerConversation:
+    conv = db.scalar(
+        select(MessengerConversation).where(
+            MessengerConversation.facebook_page_id == page.id,
+            MessengerConversation.psid == psid,
+        )
+    )
+    if conv is not None:
+        return conv
+
+    fb_thread_id = f"{page.fb_page_id}:{psid}"
+    conv = db.scalar(
+        select(MessengerConversation).where(MessengerConversation.fb_thread_id == fb_thread_id)
+    )
+    if conv is not None:
+        if not conv.psid:
+            conv.psid = psid
+        return conv
+
+    customer_name = "Messenger User"
+    if enrich_profile and page.encrypted_page_access_token:
+        try:
+            tok = decrypt_token(page.encrypted_page_access_token)
+            prof = fetch_messenger_user_profile(psid, tok)
+            if prof.get("name"):
+                customer_name = str(prof["name"])[:150]
+        except (TokenEncryptionError, MetaGraphError):
+            # Profile lookup is optional and often restricted in dev mode
+            pass
+
+    conv = MessengerConversation(
+        workspace_id=page.workspace_id,
+        facebook_page_id=page.id,
+        fb_thread_id=fb_thread_id,
+        psid=psid,
+        customer_name=customer_name,
+        ai_auto_reply_enabled=True,
+        status="waiting",
+        unread_count=0,
+    )
+    db.add(conv)
+    try:
+        with db.begin_nested():
+            db.flush()
+    except IntegrityError:
+        conv = db.scalar(
+            select(MessengerConversation).where(
+                MessengerConversation.facebook_page_id == page.id,
+                MessengerConversation.psid == psid,
+            )
+        )
+        if conv is None:
+            raise
+    return conv
+
+
+def _record_messenger_reply_log(
+    db: Session,
+    *,
+    conversation: MessengerConversation,
+    outgoing_msg: MessengerMessage,
+    original_text: str,
+    status: str,
+    rule_used: str | None = None,
+    meta_reply_id: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    db.add(
+        ReplyLog(
+            workspace_id=conversation.workspace_id,
+            facebook_page_id=conversation.facebook_page_id,
+            messenger_message_id=outgoing_msg.id,
+            platform="messenger",
+            customer_name=conversation.customer_name,
+            original_text=original_text or "(attachment)",
+            generated_reply=outgoing_msg.body,
+            rule_used=rule_used,
+            meta_reply_id=meta_reply_id,
+            status=status,
+            error_message=error_message,
+        )
+    )
+
+
+def _send_outgoing_message(
+    db: Session,
+    page: FacebookPage,
+    conversation: MessengerConversation,
+    reply_text: str,
+    *,
+    original_text: str,
+    mode: str,
+    rule_id: uuid.UUID | None = None,
+    rule_name: str | None = None,
+    existing_msg: MessengerMessage | None = None,
+) -> MessengerMessage:
+    """Enforce 24h window, decrypt token server-side, call Meta Send API, persist state & ReplyLog."""
+    now = datetime.now(timezone.utc)
+    cleaned_reply = (reply_text or "").strip()
+
+    if existing_msg is None:
+        outgoing = MessengerMessage(
+            workspace_id=conversation.workspace_id,
+            facebook_page_id=page.id,
+            conversation_id=conversation.id,
+            sender_type="bot" if mode == "auto" else "agent",
+            message_type="text",
+            body=cleaned_reply,
+            reply_mode=mode,
+            matched_rule_id=rule_id,
+            matched_rule_name=rule_name,
+            delivery_status="pending",
+            event_timestamp=now,
+        )
+        db.add(outgoing)
+        db.flush()
+    else:
+        outgoing = existing_msg
+        outgoing.body = cleaned_reply
+        outgoing.reply_mode = mode
+        outgoing.matched_rule_id = rule_id
+        outgoing.matched_rule_name = rule_name
+        outgoing.delivery_status = "pending"
+        outgoing.error_message = None
+
+    # Strict 24-hour standard messaging window check before calling Meta
+    if not conversation.psid:
+        outgoing.delivery_status = "failed"
+        outgoing.error_message = "Customer PSID is missing for this conversation."
+        _record_messenger_reply_log(
+            db,
+            conversation=conversation,
+            outgoing_msg=outgoing,
+            original_text=original_text,
+            status="failed",
+            rule_used=rule_name,
+            error_message=outgoing.error_message,
+        )
+        db.commit()
+        return outgoing
+
+    if not is_within_messaging_window(conversation, now):
+        outgoing.delivery_status = "failed"
+        outgoing.error_message = (
+            "Outside Meta's 24-hour standard messaging window. Wait for the customer to message again."
+        )
+        _record_messenger_reply_log(
+            db,
+            conversation=conversation,
+            outgoing_msg=outgoing,
+            original_text=original_text,
+            status="failed",
+            rule_used=rule_name,
+            error_message=outgoing.error_message,
+        )
+        db.commit()
+        return outgoing
+
+    if not page.encrypted_page_access_token:
+        outgoing.delivery_status = "failed"
+        outgoing.error_message = "Page authorization is missing. Please reconnect Facebook."
+        _record_messenger_reply_log(
+            db,
+            conversation=conversation,
+            outgoing_msg=outgoing,
+            original_text=original_text,
+            status="failed",
+            rule_used=rule_name,
+            error_message=outgoing.error_message,
+        )
+        db.commit()
+        return outgoing
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+    except TokenEncryptionError:
+        outgoing.delivery_status = "failed"
+        outgoing.error_message = "Stored Page authorization could not be decrypted."
+        _record_messenger_reply_log(
+            db,
+            conversation=conversation,
+            outgoing_msg=outgoing,
+            original_text=original_text,
+            status="failed",
+            rule_used=rule_name,
+            error_message=outgoing.error_message,
+        )
+        db.commit()
+        return outgoing
+
+    db.commit()
+
+    try:
+        res = send_messenger_message(page.fb_page_id, token, conversation.psid, cleaned_reply)
+        sent_at = datetime.now(timezone.utc)
+        outgoing.delivery_status = "sent"
+        outgoing.meta_message_id = res.get("message_id")
+        outgoing.error_message = None
+        outgoing.event_timestamp = sent_at
+        conversation.status = "replied"
+        conversation.last_message_at = sent_at
+        conversation.last_message_preview = _safe_preview(cleaned_reply)
+        _record_messenger_reply_log(
+            db,
+            conversation=conversation,
+            outgoing_msg=outgoing,
+            original_text=original_text,
+            status="replied",
+            rule_used=rule_name,
+            meta_reply_id=outgoing.meta_message_id,
+        )
+        db.commit()
+        logger.info(
+            "messenger_reply_sent page=%s workspace=%s conv=%s mode=%s rule=%s mid=%s",
+            page.fb_page_id,
+            conversation.workspace_id,
+            conversation.id,
+            mode,
+            rule_name,
+            outgoing.meta_message_id,
+        )
+        return outgoing
+    except MetaGraphError as exc:
+        outgoing.delivery_status = "failed"
+        outgoing.error_message = str(exc)
+        conversation.status = "failed"
+        if exc.category == "temporary_error":
+            outgoing.retry_count = (outgoing.retry_count or 0) + 1
+        elif exc.category == "needs_reauth":
+            page.connection_status = "needs_reauthorization"
+            page.token_is_valid = False
+            page.automation_enabled = False
+            page.messenger_automation_enabled = False
+            page.last_error = "Facebook authorization expired or was revoked. Please reconnect."
+        elif exc.category == "permission_missing":
+            page.connection_status = "permission_missing"
+            page.messenger_automation_enabled = False
+            page.last_error = "Required Facebook Messenger permissions are missing. Please reconnect."
+        _record_messenger_reply_log(
+            db,
+            conversation=conversation,
+            outgoing_msg=outgoing,
+            original_text=original_text,
+            status="failed",
+            rule_used=rule_name,
+            error_message=outgoing.error_message,
+        )
+        db.commit()
+        logger.warning(
+            "messenger_reply_failed page=%s workspace=%s conv=%s category=%s code=%s subcode=%s",
+            page.fb_page_id,
+            conversation.workspace_id,
+            conversation.id,
+            exc.category,
+            exc.code,
+            exc.subcode,
+        )
+        return outgoing
+
+
+def process_messenger_event(
+    db: Session,
+    event_data: dict[str, Any],
+    *,
+    enrich_profile: bool = True,
+) -> MessengerMessage | MessengerConversation | None:
+    """Process a parsed Meta Messenger event idempotently with workspace isolation."""
+    now = datetime.now(timezone.utc)
+    fb_page_id = event_data.get("fb_page_id") or ""
+    verb = event_data.get("verb") or ""
+    psid = event_data.get("psid") or ""
+
+    if not fb_page_id or not psid:
+        return None
+
+    # Match strictly to an existing connected Page in DB (never trust arbitrary Page IDs)
+    page = db.scalar(
+        select(FacebookPage).where(
+            FacebookPage.fb_page_id == fb_page_id,
+            FacebookPage.is_connected.is_(True),
+        )
+    )
+    if page is None:
+        logger.info("messenger_ignored_unknown_page page=%s verb=%s", fb_page_id, verb)
+        return None
+
+    # Handle read / delivery watermarks without creating message rows
+    if verb in {"read", "delivery"}:
+        conv = db.scalar(
+            select(MessengerConversation).where(
+                MessengerConversation.facebook_page_id == page.id,
+                MessengerConversation.psid == psid,
+            )
+        )
+        if conv is None:
+            return None
+        wm = event_data.get("watermark")
+        if isinstance(wm, int):
+            if verb == "read" and (conv.last_read_watermark is None or wm > conv.last_read_watermark):
+                conv.last_read_watermark = wm
+            elif verb == "delivery" and (
+                conv.last_delivery_watermark is None or wm > conv.last_delivery_watermark
+            ):
+                conv.last_delivery_watermark = wm
+            db.commit()
+        return conv
+
+    if verb not in {"message", "postback"}:
+        return None
+
+    meta_mid = event_data.get("meta_message_id")
+    if meta_mid:
+        existing_msg = db.scalar(
+            select(MessengerMessage).where(MessengerMessage.meta_message_id == meta_mid)
+        )
+        if existing_msg is not None:
+            return existing_msg
+
+    conv = _get_or_create_conversation(db, page, psid, enrich_profile=enrich_profile)
+    event_ts = event_data.get("event_timestamp") or now
+    text = str(event_data.get("text") or "")
+    postback_payload = event_data.get("postback_payload")
+    attachments = event_data.get("attachments") or []
+
+    incoming = MessengerMessage(
+        workspace_id=page.workspace_id,
+        facebook_page_id=page.id,
+        conversation_id=conv.id,
+        meta_message_id=meta_mid or None,
+        sender_type="customer",
+        message_type=event_data.get("message_type") or ("postback" if verb == "postback" else "text"),
+        body=text or ("(attachment)" if attachments else ""),
+        postback_payload=postback_payload,
+        attachments_json=json.dumps(attachments) if attachments else None,
+        reply_mode="incoming",
+        delivery_status="received",
+        event_timestamp=event_ts,
+    )
+    db.add(incoming)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if meta_mid:
+            return db.scalar(
+                select(MessengerMessage).where(MessengerMessage.meta_message_id == meta_mid)
+            )
+        return None
+
+    # Update conversation timestamps (customer event opens/resets the 24-hour window)
+    conv.last_message_at = event_ts
+    if conv.last_customer_message_at is None or event_ts > conv.last_customer_message_at:
+        conv.last_customer_message_at = event_ts
+    conv.last_message_preview = _safe_preview(incoming.body)
+    conv.unread_count = (conv.unread_count or 0) + 1
+    conv.status = "waiting"
+    db.commit()
+
+    logger.info(
+        "messenger_inbound_saved page=%s workspace=%s conv=%s verb=%s msg_len=%d",
+        fb_page_id,
+        page.workspace_id,
+        conv.id,
+        verb,
+        len(text),
+    )
+
+    # Check global Messenger switch, per-Page Messenger switch, per-conversation toggle & readiness
+    reply_setting = db.scalar(
+        select(ReplySetting).where(ReplySetting.workspace_id == page.workspace_id)
+    )
+    if reply_setting is None or not reply_setting.messenger_auto_reply:
+        return incoming
+
+    if not page.messenger_automation_enabled or not conv.ai_auto_reply_enabled:
+        return incoming
+
+    is_ready, _blockers = check_page_messenger_readiness(page)
+    if not is_ready:
+        return incoming
+
+    matched_rule = match_messenger_rule(db, page.workspace_id, page.id, text, postback_payload)
+    logger.info(
+        "messenger_rule_eval page=%s workspace=%s conv=%s matched_rule=%s",
+        fb_page_id,
+        page.workspace_id,
+        conv.id,
+        matched_rule.name if matched_rule else None,
+    )
+    if matched_rule is not None:
+        _send_outgoing_message(
+            db,
+            page,
+            conv,
+            matched_rule.reply_text,
+            original_text=incoming.body,
+            mode="auto",
+            rule_id=matched_rule.id,
+            rule_name=matched_rule.name,
+        )
+        return incoming
+
+    default_reply = (reply_setting.default_messenger_reply or "").strip()
+    if default_reply:
+        _send_outgoing_message(
+            db,
+            page,
+            conv,
+            default_reply,
+            original_text=incoming.body,
+            mode="auto",
+            rule_id=None,
+            rule_name="Default Reply",
+        )
+    return incoming
+
+
+def send_manual_messenger_reply(
+    db: Session,
+    page: FacebookPage,
+    conversation: MessengerConversation,
+    message_text: str,
+) -> MessengerMessage:
+    """Send a manual reply from Messenger Inbox via Meta Send API (24h window enforced)."""
+    last_customer_msg = db.scalar(
+        select(MessengerMessage.body)
+        .where(
+            MessengerMessage.conversation_id == conversation.id,
+            MessengerMessage.sender_type == "customer",
+        )
+        .order_by(MessengerMessage.event_timestamp.desc(), MessengerMessage.created_at.desc())
+        .limit(1)
+    )
+    return _send_outgoing_message(
+        db,
+        page,
+        conversation,
+        message_text,
+        original_text=last_customer_msg or "",
+        mode="manual",
+        rule_id=None,
+        rule_name="Manual Reply",
+    )
+
+
+def retry_failed_messenger_message(
+    db: Session,
+    page: FacebookPage,
+    conversation: MessengerConversation,
+    msg: MessengerMessage,
+) -> MessengerMessage:
+    """Retry sending a previously failed outgoing Messenger message."""
+    if msg.sender_type == "customer":
+        raise ValueError("Cannot retry an incoming customer message.")
+    if msg.delivery_status == "sent":
+        return msg
+    last_customer_msg = db.scalar(
+        select(MessengerMessage.body)
+        .where(
+            MessengerMessage.conversation_id == conversation.id,
+            MessengerMessage.sender_type == "customer",
+        )
+        .order_by(MessengerMessage.event_timestamp.desc(), MessengerMessage.created_at.desc())
+        .limit(1)
+    )
+    return _send_outgoing_message(
+        db,
+        page,
+        conversation,
+        msg.body,
+        original_text=last_customer_msg or "",
+        mode=msg.reply_mode if msg.reply_mode in {"auto", "manual"} else "manual",
+        rule_id=msg.matched_rule_id,
+        rule_name=msg.matched_rule_name,
+        existing_msg=msg,
+    )
+
+
+def process_stored_messenger_webhook_event(webhook_event_id: uuid.UUID) -> None:
+    """Background worker entrypoint processing a stored Messenger MetaWebhookEvent safely."""
+    if SessionLocal is None:
+        return
+    with SessionLocal() as db:
+        ev = db.scalar(select(MetaWebhookEvent).where(MetaWebhookEvent.id == webhook_event_id))
+        if ev is None or ev.status == "processed":
+            return
+        ev.status = "processing"
+        db.commit()
+        try:
+            event_data = json.loads(ev.payload_json)
+            if event_data.get("event_timestamp"):
+                event_data["event_timestamp"] = _parse_ms_timestamp(event_data["event_timestamp"])
+            result = process_messenger_event(db, event_data)
+            ev.status = "processed" if result is not None else "ignored"
+            ev.processed_at = datetime.now(timezone.utc)
+            ev.error_message = None
+            db.commit()
+        except Exception as exc:
+            logger.exception("Failed processing Messenger webhook event %s", webhook_event_id)
+            ev.status = "failed"
+            ev.error_message = str(exc)
+            ev.processed_at = datetime.now(timezone.utc)
+            db.commit()

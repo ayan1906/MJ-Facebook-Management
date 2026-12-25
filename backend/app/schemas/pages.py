@@ -14,6 +14,12 @@ class PageAutomationToggle(BaseModel):
     automation_enabled: bool
 
 
+class PageMessengerAutomationToggle(BaseModel):
+    """Toggle Page Messenger automation state independently from comments."""
+
+    messenger_automation_enabled: bool
+
+
 class MissingPermissionInfo(BaseModel):
     """Explains a missing Meta permission and the feature that requires it."""
 
@@ -44,6 +50,7 @@ class ConnectedPageOut(BaseModel):
     connection_status: str
     is_connected: bool
     automation_enabled: bool
+    messenger_automation_enabled: bool = False
     granted_permissions: list[str] = []
     missing_permissions: list[MissingPermissionInfo] = []
     available_page_tasks: list[str] = []
@@ -61,4 +68,6 @@ class ConnectedPageOut(BaseModel):
     webhook_last_error: Optional[str] = None
     automation_ready: bool = False
     automation_blockers: list[str] = []
+    messenger_automation_ready: bool = False
+    messenger_automation_blockers: list[str] = []
     last_error: Optional[str] = None

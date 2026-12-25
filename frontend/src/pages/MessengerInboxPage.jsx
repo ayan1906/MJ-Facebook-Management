@@ -1,262 +1,545 @@
 import { useState } from 'react'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'motion/react'
-import { Bot, Send } from 'lucide-react'
+import {
+  AlertTriangle,
+  Bot,
+  Clock,
+  Inbox,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+} from 'lucide-react'
+import EmptyState from '../components/EmptyState'
 import PageHeader from '../components/PageHeader'
 import StatusBadge from '../components/StatusBadge'
-import { demoConversations } from '../data/demoData'
+import { TableSkeleton } from '../components/TableSkeleton'
+import { useAuth } from '../hooks/useAuth'
+import { STALE_TIME } from '../lib/queryClient'
+import { messengerApi } from '../services/messengerApi'
+import { pagesApi } from '../services/pagesApi'
 import { TRANSITION_FAST } from '../utils/motion'
 
-export default function MessengerInboxPage() {
-  const [conversations, setConversations] = useState(demoConversations)
-  const [selectedId, setSelectedId] = useState(demoConversations[0]?.id || null)
-  const [messageInput, setMessageInput] = useState('')
+function formatTime(iso) {
+  if (!iso) return ''
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return ''
+  return dt.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
 
-  const activeConversation =
-    conversations.find((c) => c.id === selectedId) || conversations[0] || null
+export default function MessengerInboxPage() {
+  const { user } = useAuth()
+  const queryClient = useQueryClient()
+
+  const [selectedId, setSelectedId] = useState(null)
+  const [selectedPage, setSelectedPage] = useState('all')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [searchInput, setSearchInput] = useState('')
+  const [messageInput, setMessageInput] = useState('')
+  const [actionError, setActionError] = useState('')
+
+  const pagesQuery = useQuery({
+    queryKey: ['customer', user?.id, 'pages'],
+    queryFn: ({ signal }) => pagesApi.listConnected({ signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const listParams = {
+    page: 1,
+    page_size: 40,
+    ...(selectedPage !== 'all' ? { page_id: selectedPage } : {}),
+    ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
+    ...(searchInput.trim() ? { search: searchInput.trim() } : {}),
+  }
+
+  const listQuery = useQuery({
+    queryKey: ['customer', user?.id, 'messenger-conversations', listParams],
+    queryFn: ({ signal }) => messengerApi.listConversations(listParams, { signal }),
+    staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+    refetchOnReconnect: true,
+    placeholderData: keepPreviousData,
+  })
+
+  const conversations = listQuery.data?.items || []
+  const activeId =
+    conversations.some((c) => c.id === selectedId) ? selectedId : conversations[0]?.id || null
+
+  const detailQuery = useQuery({
+    queryKey: ['customer', user?.id, 'messenger-conversation', activeId],
+    queryFn: ({ signal }) => messengerApi.getConversation(activeId, { signal }),
+    enabled: Boolean(activeId),
+    staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+    refetchOnReconnect: true,
+  })
+
+  const replyMutation = useMutation({
+    mutationFn: ({ convId, message }) => messengerApi.replyToConversation(convId, message),
+    onSuccess: () => {
+      setMessageInput('')
+      setActionError('')
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversation', activeId] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversations'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'alerts'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+    },
+    onError: (err) => {
+      setActionError(err?.response?.data?.detail || 'Failed to send Messenger reply.')
+    },
+  })
+
+  const retryMutation = useMutation({
+    mutationFn: (msgId) => messengerApi.retryMessage(msgId),
+    onSuccess: () => {
+      setActionError('')
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversation', activeId] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversations'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'alerts'] })
+    },
+    onError: (err) => {
+      setActionError(err?.response?.data?.detail || 'Retry failed.')
+    },
+  })
+
+  const toggleAutoMutation = useMutation({
+    mutationFn: ({ convId, enabled }) => messengerApi.toggleConversationAutoReply(convId, enabled),
+    onSuccess: () => {
+      setActionError('')
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversation', activeId] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversations'] })
+    },
+    onError: (err) => {
+      setActionError(err?.response?.data?.detail || 'Failed to update auto-reply toggle.')
+    },
+  })
+
+  const pages = pagesQuery.data?.items || []
+  const activeConversation = detailQuery.data?.conversation || null
+  const messages = detailQuery.data?.messages || []
+  const withinWindow = Boolean(activeConversation?.within_messaging_window)
 
   function handleSendMessage(e) {
     e.preventDefault()
     const trimmed = messageInput.trim()
-    if (!trimmed || !activeConversation) return
-
-    const newMsg = {
-      id: `m-${Date.now()}`,
-      sender: 'agent',
-      text: trimmed,
-      timestamp: 'Just now',
-      status: 'sent',
-    }
-
-    setConversations((prev) =>
-      prev.map((conv) =>
-        conv.id === activeConversation.id
-          ? {
-              ...conv,
-              status: 'replied',
-              unread: false,
-              lastMessageAt: 'Just now',
-              messages: [...conv.messages, newMsg],
-            }
-          : conv,
-      ),
-    )
-    setMessageInput('')
-  }
-
-  function handleToggleAi(convId) {
-    setConversations((prev) =>
-      prev.map((conv) =>
-        conv.id === convId
-          ? { ...conv, aiAutoReplyEnabled: !conv.aiAutoReplyEnabled }
-          : conv,
-      ),
-    )
+    if (!trimmed || !activeConversation || !withinWindow) return
+    replyMutation.mutate({ convId: activeConversation.id, message: trimmed })
   }
 
   return (
-    <div>
+    <div className="space-y-4">
       <PageHeader
         title="Messenger Inbox"
-        subtitle="Manage customer Messenger conversations and AI auto-reply status."
+        subtitle="Real Facebook Messenger conversations, auto-replies, and manual responses."
+        action={
+          <button
+            type="button"
+            disabled={listQuery.isFetching || detailQuery.isFetching}
+            onClick={() => {
+              listQuery.refetch()
+              if (activeId) detailQuery.refetch()
+            }}
+            className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${
+                listQuery.isFetching || detailQuery.isFetching ? 'animate-spin' : ''
+              }`}
+            />
+            <span>Refresh</span>
+          </button>
+        }
       />
 
-      <div className="mj-surface grid min-h-[540px] grid-cols-1 overflow-hidden rounded-xl lg:grid-cols-12">
-        {/* Left column: conversation list */}
-        <aside
-          className="border-b lg:col-span-4 lg:border-b-0 lg:border-r"
-          style={{ borderColor: 'var(--border-subtle)' }}
+      {actionError && (
+        <div
+          className="flex items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs font-medium"
+          style={{
+            backgroundColor: 'var(--bg-offwhite)',
+            color: 'var(--text-on-offwhite)',
+          }}
         >
-          <div
-            className="border-b px-4 py-3"
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError('')}
+            className="rounded border border-current px-2 py-0.5 text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Filters */}
+      <div className="mj-surface flex flex-wrap items-center gap-2.5 rounded-xl p-3">
+        <div className="relative min-w-[200px] flex-1">
+          <Search
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
+            style={{ color: 'var(--text-muted)' }}
+          />
+          <input
+            type="text"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Search conversations..."
+            className="mj-input w-full rounded-lg py-1.5 pl-8 pr-3 text-sm"
+          />
+        </div>
+
+        <select
+          value={selectedPage}
+          onChange={(e) => setSelectedPage(e.target.value)}
+          aria-label="Filter by Facebook page"
+          className="mj-input rounded-lg px-3 py-1.5 text-sm"
+        >
+          <option value="all">All Facebook Pages</option>
+          {pages.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          aria-label="Filter by conversation status"
+          className="mj-input rounded-lg px-3 py-1.5 text-sm"
+        >
+          <option value="all">All Statuses</option>
+          <option value="waiting">Waiting</option>
+          <option value="replied">Replied</option>
+          <option value="failed">Failed</option>
+        </select>
+      </div>
+
+      {listQuery.isLoading && !listQuery.data ? (
+        <TableSkeleton rows={5} columns={3} />
+      ) : listQuery.isError ? (
+        <div className="mj-surface rounded-xl p-6 text-center space-y-3">
+          <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
+            Unable to load Messenger conversations.
+          </p>
+          <button
+            type="button"
+            onClick={() => listQuery.refetch()}
+            className="mj-btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+          >
+            Try Again
+          </button>
+        </div>
+      ) : conversations.length === 0 ? (
+        <EmptyState
+          icon={Inbox}
+          title="No Messenger conversations yet"
+          description="Incoming Facebook Messenger conversations will appear here automatically once Meta delivers messages webhook events."
+        />
+      ) : (
+        <div className="mj-surface grid min-h-[540px] grid-cols-1 overflow-hidden rounded-xl lg:grid-cols-12">
+          {/* Conversation list */}
+          <aside
+            className="border-b lg:col-span-4 lg:border-b-0 lg:border-r"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <p
-              className="text-[11px] font-semibold uppercase tracking-wider"
-              style={{ color: 'var(--text-muted)' }}
+            <div
+              className="border-b px-4 py-3"
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
-              Conversations ({conversations.length})
-            </p>
-          </div>
-          <ul className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {conversations.map((conv) => {
-              const lastMsg = conv.messages[conv.messages.length - 1]
-              const isSelected = activeConversation?.id === conv.id
-              return (
-                <li key={conv.id} style={{ borderColor: 'var(--border-subtle)' }}>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(conv.id)}
-                    className="w-full px-4 py-3 text-left transition-colors cursor-pointer"
-                    style={{
-                      backgroundColor: isSelected ? 'var(--bg-surface-hover)' : 'transparent',
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="truncate text-sm font-medium"
+              <p
+                className="text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Conversations ({listQuery.data?.total ?? conversations.length})
+              </p>
+            </div>
+            <ul
+              className="max-h-[520px] divide-y overflow-y-auto"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              {conversations.map((conv) => {
+                const isSelected = activeId === conv.id
+                return (
+                  <li key={conv.id} style={{ borderColor: 'var(--border-subtle)' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedId(conv.id)
+                        setActionError('')
+                      }}
+                      className="w-full px-4 py-3 text-left transition-colors cursor-pointer"
+                      style={{
+                        backgroundColor: isSelected ? 'var(--bg-surface-hover)' : 'transparent',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="truncate text-sm font-medium"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            {conv.customer_name}
+                          </span>
+                          {conv.unread_count > 0 && (
+                            <span
+                              className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-bold"
+                              style={{
+                                backgroundColor: 'var(--bg-inverse)',
+                                color: 'var(--text-inverse)',
+                              }}
+                            >
+                              {conv.unread_count}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className="shrink-0 text-[11px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {formatTime(conv.last_message_at)}
+                        </span>
+                      </div>
+                      <p
+                        className="mt-1 line-clamp-1 text-xs"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {conv.last_message_preview || 'No messages yet'}
+                      </p>
+                      <div className="mt-2 flex items-center justify-between gap-2">
+                        <span
+                          className="truncate text-[11px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {conv.page_name || 'Facebook Page'}
+                        </span>
+                        <StatusBadge status={conv.status} />
+                      </div>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          </aside>
+
+          {/* Selected conversation thread */}
+          <section className="flex flex-col lg:col-span-8">
+            {activeConversation ? (
+              <>
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2
+                        className="truncate text-sm font-semibold"
                         style={{ color: 'var(--text-primary)' }}
                       >
-                        {conv.customerName}
-                      </span>
+                        {activeConversation.customer_name}
+                      </h2>
                       <span
-                        className="shrink-0 text-[11px]"
-                        style={{ color: 'var(--text-muted)' }}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          color: withinWindow ? 'var(--text-primary)' : 'var(--text-muted)',
+                        }}
                       >
-                        {conv.lastMessageAt}
+                        <Clock className="h-3 w-3" />
+                        {withinWindow ? '24h window open' : '24h window expired'}
                       </span>
                     </div>
-                    <p
-                      className="mt-1 line-clamp-1 text-xs"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {lastMsg ? lastMsg.text : ''}
+                    <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                      {activeConversation.page_name}
                     </p>
-                    <div className="mt-2 flex items-center justify-between gap-2">
-                      <span
-                        className="truncate text-[11px]"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        {conv.pageName}
-                      </span>
-                      <StatusBadge status={conv.status} />
-                    </div>
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-        </aside>
+                  </div>
 
-        {/* Right column: selected conversation */}
-        <section className="flex flex-col lg:col-span-8">
-          {activeConversation ? (
-            <>
-              <div
-                className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              >
-                <div>
-                  <h2
-                    className="text-sm font-semibold"
-                    style={{ color: 'var(--text-primary)' }}
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.97 }}
+                    disabled={toggleAutoMutation.isPending}
+                    onClick={() =>
+                      toggleAutoMutation.mutate({
+                        convId: activeConversation.id,
+                        enabled: !activeConversation.ai_auto_reply_enabled,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors disabled:opacity-60"
+                    style={
+                      activeConversation.ai_auto_reply_enabled
+                        ? {
+                            backgroundColor: 'var(--bg-inverse)',
+                            color: 'var(--text-inverse)',
+                            borderColor: 'var(--bg-inverse)',
+                          }
+                        : {
+                            backgroundColor: 'var(--bg-subtle)',
+                            color: 'var(--text-secondary)',
+                            borderColor: 'var(--border-subtle)',
+                          }
+                    }
                   >
-                    {activeConversation.customerName}
-                  </h2>
-                  <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                    {activeConversation.pageName}
-                  </p>
+                    <Bot className="h-3.5 w-3.5" />
+                    Auto-Reply: {activeConversation.ai_auto_reply_enabled ? 'On' : 'Off'}
+                  </motion.button>
                 </div>
 
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.97 }}
-                  onClick={() => handleToggleAi(activeConversation.id)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors"
-                  style={
-                    activeConversation.aiAutoReplyEnabled
-                      ? {
-                          backgroundColor: 'var(--bg-inverse)',
-                          color: 'var(--text-inverse)',
-                          borderColor: 'var(--bg-inverse)',
-                        }
-                      : {
-                          backgroundColor: 'var(--bg-subtle)',
-                          color: 'var(--text-secondary)',
-                          borderColor: 'var(--border-subtle)',
-                        }
-                  }
+                <div
+                  className="max-h-[420px] flex-1 space-y-3 overflow-y-auto p-4"
+                  style={{ backgroundColor: 'var(--bg-app)' }}
                 >
-                  <Bot className="h-3.5 w-3.5" />
-                  AI Auto-Reply: {activeConversation.aiAutoReplyEnabled ? 'On' : 'Off'}
-                </motion.button>
-              </div>
+                  {detailQuery.isLoading && messages.length === 0 ? (
+                    <TableSkeleton rows={3} columns={2} />
+                  ) : messages.length === 0 ? (
+                    <p className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                      No messages recorded in this thread yet.
+                    </p>
+                  ) : (
+                    messages.map((msg) => {
+                      const isCustomer = msg.sender_type === 'customer'
+                      const isFailed = msg.delivery_status === 'failed'
+                      return (
+                        <motion.div
+                          key={msg.id}
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={TRANSITION_FAST}
+                          className={`flex flex-col ${isCustomer ? 'items-start' : 'items-end'}`}
+                        >
+                          <div
+                            className="max-w-[80%] space-y-1 rounded-xl px-3.5 py-2.5 text-sm"
+                            style={
+                              isCustomer
+                                ? {
+                                    backgroundColor: 'var(--bg-surface)',
+                                    color: 'var(--text-primary)',
+                                    border: '1px solid var(--border-subtle)',
+                                  }
+                                : isFailed
+                                  ? {
+                                      backgroundColor: 'var(--bg-offwhite)',
+                                      color: 'var(--text-on-offwhite)',
+                                      border: '1px solid var(--border-strong)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--bg-inverse)',
+                                      color: 'var(--text-inverse)',
+                                    }
+                            }
+                          >
+                            <p className="whitespace-pre-wrap break-words">{msg.body}</p>
+                            {msg.postback_payload && (
+                              <p className="text-[11px] opacity-75">
+                                Payload: {msg.postback_payload}
+                              </p>
+                            )}
+                            {msg.attachments?.length > 0 && (
+                              <p className="text-[11px] opacity-75">
+                                Attachments: {msg.attachments.map((a) => a.type).join(', ')}
+                              </p>
+                            )}
+                            {isFailed && msg.error_message && (
+                              <p className="pt-1 text-[11px] opacity-90">
+                                Error: {msg.error_message}
+                              </p>
+                            )}
+                          </div>
+                          <div
+                            className="mt-1 flex flex-wrap items-center gap-2 text-[11px]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <span>
+                              {isCustomer
+                                ? activeConversation.customer_name
+                                : msg.reply_mode === 'auto'
+                                  ? msg.matched_rule_name
+                                    ? `Auto (${msg.matched_rule_name})`
+                                    : 'Auto-Reply'
+                                  : 'Manual Reply'}{' '}
+                              · {formatTime(msg.timestamp)}
+                              {!isCustomer ? ` · ${msg.delivery_status}` : ''}
+                            </span>
+                            {isFailed && withinWindow && (
+                              <button
+                                type="button"
+                                disabled={retryMutation.isPending}
+                                onClick={() => retryMutation.mutate(msg.id)}
+                                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                                style={{
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              >
+                                <RotateCcw className="h-2.5 w-2.5" />
+                                Retry
+                              </button>
+                            )}
+                          </div>
+                        </motion.div>
+                      )
+                    })
+                  )}
+                </div>
 
-              <div
-                className="flex-1 space-y-3 overflow-y-auto p-4"
-                style={{ backgroundColor: 'var(--bg-app)' }}
-              >
-                {activeConversation.messages.map((msg) => {
-                  const isCustomer = msg.sender === 'customer'
-                  const isFailed = msg.status === 'failed'
-                  return (
-                    <motion.div
-                      key={msg.id}
-                      initial={{ opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={TRANSITION_FAST}
-                      className={`flex flex-col ${isCustomer ? 'items-start' : 'items-end'}`}
+                <form
+                  onSubmit={handleSendMessage}
+                  className="space-y-1.5 border-t p-3"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {!withinWindow && (
+                    <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Meta&apos;s 24-hour standard messaging window has expired for this customer.
+                      Replies can be sent once the customer sends a new message.
+                    </p>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={messageInput}
+                      disabled={!withinWindow || replyMutation.isPending}
+                      onChange={(e) => setMessageInput(e.target.value)}
+                      placeholder={
+                        withinWindow
+                          ? 'Type a Messenger reply...'
+                          : 'Waiting for customer to reopen the 24h window...'
+                      }
+                      className="mj-input flex-1 rounded-lg px-3 py-2 text-sm disabled:opacity-50"
+                    />
+                    <motion.button
+                      type="submit"
+                      whileTap={{ scale: 0.97 }}
+                      disabled={!withinWindow || !messageInput.trim() || replyMutation.isPending}
+                      className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium cursor-pointer disabled:opacity-50"
                     >
-                      <div
-                        className="max-w-[80%] rounded-xl px-3.5 py-2.5 text-sm"
-                        style={
-                          isCustomer
-                            ? {
-                                backgroundColor: 'var(--bg-surface)',
-                                color: 'var(--text-primary)',
-                                border: '1px solid var(--border-subtle)',
-                              }
-                            : isFailed
-                              ? {
-                                  backgroundColor: 'var(--bg-offwhite)',
-                                  color: 'var(--text-on-offwhite)',
-                                  border: '1px solid var(--border-strong)',
-                                }
-                              : {
-                                  backgroundColor: 'var(--bg-inverse)',
-                                  color: 'var(--text-inverse)',
-                                }
-                        }
-                      >
-                        <p>{msg.text}</p>
-                      </div>
-                      <span className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        {msg.sender === 'ai'
-                          ? 'AI Auto-Reply'
-                          : msg.sender === 'agent'
-                            ? 'You'
-                            : activeConversation.customerName}{' '}
-                        · {msg.timestamp}
-                      </span>
-                    </motion.div>
-                  )
-                })}
-              </div>
-
-              <form
-                onSubmit={handleSendMessage}
-                className="flex items-center gap-2 border-t p-3"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
-                }}
+                      <Send className="h-4 w-4" />
+                      <span>{replyMutation.isPending ? 'Sending...' : 'Send'}</span>
+                    </motion.button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <div
+                className="flex flex-1 items-center justify-center p-8 text-sm"
+                style={{ color: 'var(--text-muted)' }}
               >
-                <input
-                  type="text"
-                  value={messageInput}
-                  onChange={(e) => setMessageInput(e.target.value)}
-                  placeholder="Type a message..."
-                  className="mj-input flex-1 rounded-lg px-3 py-2 text-sm"
-                />
-                <motion.button
-                  type="submit"
-                  whileTap={{ scale: 0.97 }}
-                  className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium cursor-pointer"
-                >
-                  <Send className="h-4 w-4" />
-                  Send
-                </motion.button>
-              </form>
-            </>
-          ) : (
-            <div
-              className="flex flex-1 items-center justify-center p-8 text-sm"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              Select a conversation to view messages.
-            </div>
-          )}
-        </section>
-      </div>
+                Select a conversation to view messages.
+              </div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   )
 }

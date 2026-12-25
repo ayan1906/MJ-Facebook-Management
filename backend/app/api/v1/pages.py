@@ -33,10 +33,15 @@ from app.schemas.pages import (
     ConnectPagesRequest,
     MissingPermissionInfo,
     PageAutomationToggle,
+    PageMessengerAutomationToggle,
 )
 from app.services.comment_automation_service import (
     check_page_automation_readiness,
     sync_page_webhook_subscription,
+)
+from app.services.messenger_automation_service import (
+    check_page_messenger_readiness,
+    sync_page_all_webhook_subscriptions,
 )
 from app.services.token_health_service import (
     apply_token_debug_metadata,
@@ -59,6 +64,7 @@ def _serialize_page(page: FacebookPage) -> ConnectedPageOut:
         else []
     )
     ready, blockers = check_page_automation_readiness(page)
+    ms_ready, ms_blockers = check_page_messenger_readiness(page)
     return ConnectedPageOut(
         id=str(page.id),
         fb_page_id=page.fb_page_id,
@@ -68,6 +74,7 @@ def _serialize_page(page: FacebookPage) -> ConnectedPageOut:
         connection_status=page.connection_status,
         is_connected=page.is_connected,
         automation_enabled=page.automation_enabled,
+        messenger_automation_enabled=page.messenger_automation_enabled,
         granted_permissions=granted,
         missing_permissions=missing,
         available_page_tasks=json.loads(page.available_page_tasks)
@@ -93,6 +100,8 @@ def _serialize_page(page: FacebookPage) -> ConnectedPageOut:
         webhook_last_error=page.webhook_last_error,
         automation_ready=ready,
         automation_blockers=blockers,
+        messenger_automation_ready=ms_ready,
+        messenger_automation_blockers=ms_blockers,
         last_error=page.last_error,
     )
 
@@ -522,13 +531,48 @@ def toggle_customer_page_automation(
     return _serialize_page(page).model_dump()
 
 
+@router.patch("/{page_id}/messenger-automation")
+def toggle_customer_page_messenger_automation(
+    page_id: uuid.UUID,
+    payload: PageMessengerAutomationToggle,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Enable or disable Messenger auto-reply independently from comment automation."""
+    page = db.scalar(select(FacebookPage).where(FacebookPage.id == page_id))
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facebook Page not found.")
+    if page.workspace_id != current_user.workspace_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this Facebook Page.",
+        )
+    if not page.is_connected or page.connection_status != "connected":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reconnect this Facebook Page before enabling Messenger automation.",
+        )
+
+    if payload.messenger_automation_enabled:
+        ready, blockers = check_page_messenger_readiness(page)
+        if not ready:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=" ".join(blockers),
+            )
+
+    page.messenger_automation_enabled = payload.messenger_automation_enabled
+    db.commit()
+    return _serialize_page(page).model_dump()
+
+
 @router.post("/{page_id}/webhook/subscribe")
 def subscribe_page_webhook(
     page_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Subscribe or re-subscribe a connected Page to Meta 'feed' webhook events."""
+    """Subscribe or re-subscribe a connected Page to Meta 'feed' and Messenger webhook events."""
     page = db.scalar(select(FacebookPage).where(FacebookPage.id == page_id))
     if page is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facebook Page not found.")
@@ -538,7 +582,7 @@ def subscribe_page_webhook(
             detail="You do not have access to this Facebook Page.",
         )
 
-    page, err = sync_page_webhook_subscription(db, page)
+    page, err = sync_page_all_webhook_subscriptions(db, page, include_messenger=True)
     if err is not None:
         status_code = (
             status.HTTP_503_SERVICE_UNAVAILABLE
@@ -596,6 +640,7 @@ def disconnect_customer_page(
 
     page.is_connected = False
     page.automation_enabled = False
+    page.messenger_automation_enabled = False
     page.connection_status = "disconnected"
     page.encrypted_page_access_token = None
     page.token_is_valid = False

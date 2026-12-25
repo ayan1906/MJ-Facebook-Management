@@ -99,8 +99,12 @@ def get_admin_dashboard(
     ).subquery()
 
     log_stats = select(
-        func.coalesce(func.sum(case((ReplyLog.platform == "Messenger", 1), else_=0)), 0).label("messages"),
-        func.coalesce(func.sum(case((ReplyLog.platform == "Comment", 1), else_=0)), 0).label("comments"),
+        func.coalesce(
+            func.sum(case((func.lower(ReplyLog.platform) == "messenger", 1), else_=0)), 0
+        ).label("messages"),
+        func.coalesce(
+            func.sum(case((func.lower(ReplyLog.platform) == "comment", 1), else_=0)), 0
+        ).label("comments"),
         func.coalesce(func.sum(case((ReplyLog.status == "failed", 1), else_=0)), 0).label("failed"),
     ).subquery()
 

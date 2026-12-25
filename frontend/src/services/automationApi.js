@@ -5,6 +5,9 @@ export const automationApi = {
   getDashboard: (params = {}, options = {}) =>
     apiClient.get('/api/v1/dashboard', { params, ...options }).then((r) => r.data),
 
+  getAlerts: (options = {}) =>
+    apiClient.get('/api/v1/dashboard/alerts', options).then((r) => r.data),
+
   // Comments
   listComments: (params = {}, options = {}) =>
     apiClient.get('/api/v1/comments', { params, ...options }).then((r) => r.data),

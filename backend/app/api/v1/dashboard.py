@@ -13,8 +13,63 @@ from app.models.facebook_page import FacebookPage
 from app.models.messenger import MessengerConversation, MessengerMessage
 from app.models.user import User
 from app.services.comment_automation_service import check_page_automation_readiness
+from app.services.messenger_automation_service import check_page_messenger_readiness
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+
+
+@router.get("/alerts")
+def get_customer_alerts(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    """Lightweight real notification counts for the workspace header bell."""
+    ws_id = current_user.workspace_id
+    failed_comments = int(
+        db.scalar(
+            select(func.count(Comment.id)).where(
+                Comment.workspace_id == ws_id,
+                Comment.reply_status == "failed",
+            )
+        )
+        or 0
+    )
+    failed_messages = int(
+        db.scalar(
+            select(func.count(MessengerMessage.id)).where(
+                MessengerMessage.workspace_id == ws_id,
+                MessengerMessage.delivery_status == "failed",
+            )
+        )
+        or 0
+    )
+    unread_messages = int(
+        db.scalar(
+            select(func.coalesce(func.sum(MessengerConversation.unread_count), 0)).where(
+                MessengerConversation.workspace_id == ws_id,
+            )
+        )
+        or 0
+    )
+    reauth_pages = int(
+        db.scalar(
+            select(func.count(FacebookPage.id)).where(
+                FacebookPage.workspace_id == ws_id,
+                FacebookPage.is_connected.is_(True),
+                FacebookPage.connection_status.in_(
+                    ["needs_reauthorization", "permission_missing", "expired"]
+                ),
+            )
+        )
+        or 0
+    )
+    return {
+        "failed_comments": failed_comments,
+        "failed_messages": failed_messages,
+        "unread_messages": unread_messages,
+        "reauth_pages": reauth_pages,
+        "total_alerts": failed_comments + failed_messages + reauth_pages,
+    }
 
 
 def _resolve_start_dt(range_key: str) -> Optional[datetime]:
@@ -66,6 +121,7 @@ def get_customer_dashboard(
 
     connected_pages = 0
     active_automations = 0
+    messenger_connected = False
     for p in scoped_pages:
         is_truly_connected = bool(
             p.is_connected
@@ -78,6 +134,9 @@ def get_customer_dashboard(
         ready, _blockers = check_page_automation_readiness(p)
         if is_truly_connected and p.automation_enabled and ready:
             active_automations += 1
+        ms_ready, _ms_blockers = check_page_messenger_readiness(p)
+        if is_truly_connected and ms_ready:
+            messenger_connected = True
 
     # 2. Aggregated Comment Metrics (single SQL query)
     comment_filters = [Comment.workspace_id == ws_id]
@@ -321,7 +380,7 @@ def get_customer_dashboard(
         "range": range,
         "page_id": str(page_id) if page_id else None,
         "updated_at": now.isoformat(),
-        "messenger_connected": False,
+        "messenger_connected": messenger_connected or messenger_messages > 0,
         "pages": [
             {
                 "id": str(p.id),

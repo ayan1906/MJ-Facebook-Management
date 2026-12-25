@@ -18,6 +18,10 @@ from app.services.comment_automation_service import (
     process_stored_webhook_event,
     verify_webhook_signature,
 )
+from app.services.messenger_automation_service import (
+    parse_page_messaging_events,
+    process_stored_messenger_webhook_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +35,7 @@ def _summarize_payload_shape(payload: dict[str, Any]) -> list[str]:
     for entry in payload.get("entry") or []:
         page_id = str(entry.get("id") or "?")
         changes = entry.get("changes") or []
-        if not changes:
-            summary.append(f"object={obj} page={page_id} changes=0")
-            continue
+        messaging = entry.get("messaging") or []
         for ch in changes:
             field = str(ch.get("field") or "?")
             val = ch.get("value") if isinstance(ch.get("value"), dict) else {}
@@ -43,6 +45,22 @@ def _summarize_payload_shape(payload: dict[str, Any]) -> list[str]:
             summary.append(
                 f"object={obj} page={page_id} field={field} item={item} verb={verb} has_comment_id={has_cid}"
             )
+        for ms in messaging:
+            if not isinstance(ms, dict):
+                continue
+            if isinstance(ms.get("message"), dict):
+                is_echo = bool(ms["message"].get("is_echo"))
+                summary.append(
+                    f"object={obj} page={page_id} field=messages is_echo={is_echo} has_mid={bool(ms['message'].get('mid'))}"
+                )
+            elif isinstance(ms.get("postback"), dict):
+                summary.append(f"object={obj} page={page_id} field=messaging_postbacks")
+            elif isinstance(ms.get("read"), dict):
+                summary.append(f"object={obj} page={page_id} field=message_reads")
+            elif isinstance(ms.get("delivery"), dict):
+                summary.append(f"object={obj} page={page_id} field=message_deliveries")
+        if not changes and not messaging:
+            summary.append(f"object={obj} page={page_id} changes=0 messaging=0")
     return summary or [f"object={obj} entries=0"]
 
 
@@ -98,72 +116,97 @@ async def receive_meta_webhook(
         ) from exc
 
     shape = _summarize_payload_shape(payload) if isinstance(payload, dict) else ["non_dict"]
-    events = parse_page_feed_comment_events(payload) if isinstance(payload, dict) else []
-    logger.info("meta_webhook_parsed count=%d shape=%s", len(events), "; ".join(shape[:5]))
+    comment_events = parse_page_feed_comment_events(payload) if isinstance(payload, dict) else []
+    messenger_events = parse_page_messaging_events(payload) if isinstance(payload, dict) else []
+    logger.info(
+        "meta_webhook_parsed comments=%d messenger=%d shape=%s",
+        len(comment_events),
+        len(messenger_events),
+        "; ".join(shape[:5]),
+    )
 
-    accepted_ids = []
+    accepted_comments = []
+    accepted_messenger = []
     duplicate_count = 0
 
-    for ev in events:
-        existing = db.scalar(
-            select(MetaWebhookEvent.id).where(MetaWebhookEvent.event_key == ev["event_key"])
-        )
-        if existing is not None:
-            duplicate_count += 1
-            logger.info(
-                "meta_webhook_duplicate page=%s comment_id=%s verb=%s",
-                ev["fb_page_id"],
-                ev["fb_comment_id"],
-                ev.get("verb"),
+    def _persist_events(ev_list: list[dict[str, Any]], channel: str, target_ids: list) -> None:
+        nonlocal duplicate_count
+        for ev in ev_list:
+            existing = db.scalar(
+                select(MetaWebhookEvent.id).where(MetaWebhookEvent.event_key == ev["event_key"])
             )
-            continue
+            if existing is not None:
+                duplicate_count += 1
+                logger.info(
+                    "meta_webhook_duplicate channel=%s page=%s verb=%s",
+                    channel,
+                    ev["fb_page_id"],
+                    ev.get("verb"),
+                )
+                continue
 
-        serializable = dict(ev)
-        if isinstance(serializable.get("comment_created_at"), datetime):
-            serializable["comment_created_at"] = serializable["comment_created_at"].isoformat()
+            serializable = dict(ev)
+            for dt_key in ("comment_created_at", "event_timestamp"):
+                if isinstance(serializable.get(dt_key), datetime):
+                    serializable[dt_key] = serializable[dt_key].isoformat()
 
-        record = MetaWebhookEvent(
-            event_key=ev["event_key"],
-            fb_page_id=ev["fb_page_id"],
-            field=ev["field"],
-            verb=ev.get("verb"),
-            status="accepted",
-            payload_json=json.dumps(serializable),
-            processed_at=None,
-        )
-        # Use a savepoint so a single duplicate never rolls back earlier accepted events
-        try:
-            with db.begin_nested():
-                db.add(record)
-                db.flush()
-            accepted_ids.append(record.id)
-        except IntegrityError:
-            duplicate_count += 1
-            logger.info(
-                "meta_webhook_duplicate_race page=%s comment_id=%s",
-                ev["fb_page_id"],
-                ev["fb_comment_id"],
+            record = MetaWebhookEvent(
+                event_key=ev["event_key"],
+                fb_page_id=ev["fb_page_id"],
+                field=ev["field"],
+                verb=ev.get("verb"),
+                status="accepted",
+                payload_json=json.dumps(serializable),
+                processed_at=None,
             )
+            # Savepoint so a single duplicate never rolls back earlier accepted events
+            try:
+                with db.begin_nested():
+                    db.add(record)
+                    db.flush()
+                target_ids.append(record.id)
+            except IntegrityError:
+                duplicate_count += 1
+                logger.info(
+                    "meta_webhook_duplicate_race channel=%s page=%s",
+                    channel,
+                    ev["fb_page_id"],
+                )
 
-    if accepted_ids:
+    _persist_events(comment_events, "comment", accepted_comments)
+    _persist_events(messenger_events, "messenger", accepted_messenger)
+
+    total_accepted = len(accepted_comments) + len(accepted_messenger)
+    if total_accepted:
         try:
             db.commit()
         except SQLAlchemyError as exc:
             db.rollback()
-            logger.exception("meta_webhook_commit_failed count=%d err=%s", len(accepted_ids), type(exc).__name__)
+            logger.exception(
+                "meta_webhook_commit_failed count=%d err=%s",
+                total_accepted,
+                type(exc).__name__,
+            )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Failed to persist webhook events.",
             ) from exc
 
-        logger.info("meta_webhook_committed accepted=%d duplicates=%d", len(accepted_ids), duplicate_count)
-        for event_id in accepted_ids:
+        logger.info(
+            "meta_webhook_committed comments=%d messenger=%d duplicates=%d",
+            len(accepted_comments),
+            len(accepted_messenger),
+            duplicate_count,
+        )
+        for event_id in accepted_comments:
             background_tasks.add_task(process_stored_webhook_event, event_id)
+        for event_id in accepted_messenger:
+            background_tasks.add_task(process_stored_messenger_webhook_event, event_id)
     else:
         logger.info("meta_webhook_noop accepted=0 duplicates=%d", duplicate_count)
 
     return {
         "status": "accepted",
-        "accepted": len(accepted_ids),
+        "accepted": total_accepted,
         "duplicates": duplicate_count,
     }
