@@ -16,6 +16,7 @@ from app.database.session import SessionLocal
 from app.integrations.meta_graph import (
     MetaGraphError,
     fetch_comment_details,
+    fetch_page_recent_comments,
     get_page_webhook_subscriptions,
     reply_to_comment,
     subscribe_page_webhooks,
@@ -356,7 +357,12 @@ def _send_reply_for_comment(
         return comment
 
 
-def process_comment_event(db: Session, event_data: dict[str, Any]) -> Comment | None:
+def process_comment_event(
+    db: Session,
+    event_data: dict[str, Any],
+    *,
+    enrich_from_meta: bool = True,
+) -> Comment | None:
     """Process one parsed Page feed comment event safely with full idempotency and isolation."""
     now = datetime.now(timezone.utc)
     fb_page_id = event_data["fb_page_id"]
@@ -437,7 +443,7 @@ def process_comment_event(db: Session, event_data: dict[str, Any]) -> Comment | 
     parent_id = event_data.get("parent_comment_id")
     comment_created_at = event_data.get("comment_created_at")
 
-    if (not message or not sender_id) and page.encrypted_page_access_token:
+    if enrich_from_meta and (not message or not sender_id) and page.encrypted_page_access_token:
         try:
             tok = decrypt_token(page.encrypted_page_access_token)
             details = fetch_comment_details(fb_comment_id, tok)
@@ -633,3 +639,143 @@ def process_stored_webhook_event(webhook_event_id: uuid.UUID) -> None:
             ev.error_message = str(exc)
             ev.processed_at = datetime.now(timezone.utc)
             db.commit()
+
+
+def sync_comments_for_page(
+    db: Session,
+    page: FacebookPage,
+    *,
+    post_limit: int = 10,
+    comment_limit: int = 25,
+) -> dict[str, Any]:
+    """Fetch real recent comments from Meta Graph API and run the idempotent reply pipeline."""
+    summary = {
+        "page_id": str(page.id),
+        "page_name": page.name,
+        "fetched": 0,
+        "new_comments": 0,
+        "replied": 0,
+        "skipped": 0,
+        "failed": 0,
+        "error": None,
+    }
+    if not page.encrypted_page_access_token or not page.is_connected:
+        summary["error"] = "Page is not actively connected."
+        return summary
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+    except TokenEncryptionError:
+        summary["error"] = "Stored Page authorization could not be decrypted."
+        return summary
+
+    try:
+        events = fetch_page_recent_comments(
+            page.fb_page_id,
+            token,
+            post_limit=post_limit,
+            comment_limit=comment_limit,
+        )
+    except MetaGraphError as exc:
+        logger.warning(
+            "comment_sync_fetch_failed page=%s category=%s code=%s",
+            page.fb_page_id,
+            exc.category,
+            exc.code,
+        )
+        summary["error"] = str(exc)
+        return summary
+
+    summary["fetched"] = len(events)
+    if not events:
+        return summary
+
+    # Batch check existing comment IDs to count genuinely new items cleanly
+    fetched_ids = [ev["fb_comment_id"] for ev in events]
+    existing_ids = set(
+        db.scalars(select(Comment.fb_comment_id).where(Comment.fb_comment_id.in_(fetched_ids))).all()
+    )
+    own_reply_ids = set(
+        db.scalars(select(Comment.meta_reply_id).where(Comment.meta_reply_id.in_(fetched_ids))).all()
+    )
+
+    for ev in events:
+        cid = ev["fb_comment_id"]
+        if cid in existing_ids or cid in own_reply_ids:
+            continue
+        comment = process_comment_event(db, ev, enrich_from_meta=False)
+        if comment is None:
+            continue
+        summary["new_comments"] += 1
+        if comment.reply_status == "replied":
+            summary["replied"] += 1
+        elif comment.reply_status == "failed":
+            summary["failed"] += 1
+        else:
+            summary["skipped"] += 1
+
+    if summary["new_comments"] > 0:
+        logger.info(
+            "comment_sync_done page=%s fetched=%d new=%d replied=%d skipped=%d failed=%d",
+            page.fb_page_id,
+            summary["fetched"],
+            summary["new_comments"],
+            summary["replied"],
+            summary["skipped"],
+            summary["failed"],
+        )
+    return summary
+
+
+def run_periodic_comment_sync() -> int:
+    """Poll connected Pages for real new Facebook comments when webhooks are unavailable."""
+    settings = get_settings()
+    if not settings.is_meta_oauth_configured or SessionLocal is None:
+        return 0
+
+    total_new = 0
+    with SessionLocal() as db:
+        pages = db.scalars(
+            select(FacebookPage).where(
+                FacebookPage.is_connected.is_(True),
+                FacebookPage.connection_status == "connected",
+                FacebookPage.token_is_valid.is_not(False),
+                FacebookPage.encrypted_page_access_token.is_not(None),
+            )
+        ).all()
+
+        for page in pages:
+            try:
+                res = sync_comments_for_page(
+                    db,
+                    page,
+                    post_limit=settings.meta_comment_sync_post_limit,
+                    comment_limit=settings.meta_comment_sync_comment_limit,
+                )
+                total_new += int(res.get("new_comments") or 0)
+            except Exception:
+                logger.exception("Unexpected error during comment sync for page %s", page.id)
+
+    return total_new
+
+
+async def comment_sync_monitor_loop(stop_event) -> None:
+    """Lightweight asyncio loop syncing real Facebook comments periodically."""
+    import asyncio
+
+    interval = max(30, get_settings().meta_comment_sync_interval_seconds)
+    # Short startup delay so server binds port cleanly before first outbound Graph call
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=10)
+    except asyncio.TimeoutError:
+        pass
+
+    while not stop_event.is_set():
+        try:
+            await asyncio.to_thread(run_periodic_comment_sync)
+        except Exception:
+            logger.exception("Comment sync monitor iteration failed.")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            continue

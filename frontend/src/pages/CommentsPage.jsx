@@ -39,6 +39,7 @@ export default function CommentsPage() {
   const [replyingId, setReplyingId] = useState(null)
   const [replyDraft, setReplyDraft] = useState('')
   const [actionError, setActionError] = useState('')
+  const [syncNotice, setSyncNotice] = useState('')
 
   const pagesQuery = useQuery({
     queryKey: ['customer', user?.id, 'pages'],
@@ -94,6 +95,29 @@ export default function CommentsPage() {
     },
   })
 
+  const syncMutation = useMutation({
+    mutationFn: (pageId) => automationApi.syncComments(pageId),
+    onSuccess: (res) => {
+      setActionError('')
+      const firstErr = res?.pages?.find((p) => p.error)?.error
+      if (firstErr && res.fetched === 0) {
+        setActionError(firstErr)
+        setSyncNotice('')
+      } else {
+        setSyncNotice(
+          `Synced ${res?.fetched || 0} comment(s): ${res?.new_comments || 0} new, ${res?.replied || 0} replied, ${res?.skipped || 0} skipped, ${res?.failed || 0} failed.`,
+        )
+      }
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'comments'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'reply-logs'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+    },
+    onError: (err) => {
+      setSyncNotice('')
+      setActionError(err?.response?.data?.detail || 'Failed to sync Facebook comments.')
+    },
+  })
+
   const pages = pagesQuery.data?.items || []
   const items = commentsQuery.data?.items || []
   const total = commentsQuery.data?.total || 0
@@ -105,17 +129,45 @@ export default function CommentsPage() {
         title="Comment Manager"
         subtitle="Monitor real Facebook post comments and automated or manual replies."
         action={
-          <button
-            type="button"
-            disabled={commentsQuery.isFetching}
-            onClick={() => commentsQuery.refetch()}
-            className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${commentsQuery.isFetching ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={syncMutation.isPending}
+              onClick={() => syncMutation.mutate(selectedPage)}
+              className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncMutation.isPending ? 'animate-spin' : ''}`} />
+              <span>{syncMutation.isPending ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={commentsQuery.isFetching}
+              onClick={() => commentsQuery.refetch()}
+              className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${commentsQuery.isFetching ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
         }
       />
+
+      {syncNotice && (
+        <div
+          className="mj-surface-subtle mb-4 flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-xs"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          <span>{syncNotice}</span>
+          <button
+            type="button"
+            onClick={() => setSyncNotice('')}
+            className="text-[11px] font-medium underline cursor-pointer"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {actionError && (
         <div

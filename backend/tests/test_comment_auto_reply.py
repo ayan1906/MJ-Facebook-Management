@@ -95,6 +95,7 @@ def comment_env(monkeypatch):
     monkeypatch.setattr(settings, "meta_webhook_verify_token", "verify-tok-123")
     monkeypatch.setattr(settings, "meta_token_encryption_key", Fernet.generate_key().decode("utf-8"))
     monkeypatch.setattr(settings, "meta_health_monitor_enabled", False)
+    monkeypatch.setattr(settings, "meta_comment_sync_enabled", False)
 
     class _FakeSigningKey:
         key = public_key
@@ -477,3 +478,90 @@ def test_webhook_batch_duplicate_savepoint_and_variant_payloads(monkeypatch, com
         rows = db.scalars(select(MetaWebhookEvent)).all()
         assert len(rows) == 1
         assert rows[0].fb_page_id == "PAGE_BATCH"
+
+
+def test_graph_api_comment_sync_auto_reply_dedup_and_isolation(monkeypatch, comment_env):
+    SessionLocal, make_token, _settings = comment_env
+    client = TestClient(app)
+
+    tok_a = make_token(str(uuid.uuid4()), "sync_a@mj.test")
+    tok_b = make_token(str(uuid.uuid4()), "sync_b@mj.test")
+    me_a = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_a}"}).json()
+    client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_b}"})
+    ws_a_id = uuid.UUID(me_a["workspace"]["id"])
+
+    with SessionLocal() as db:
+        page_a = _seed_ready_page(db, ws_a_id, "PAGE_SYNC")
+        page_a_id = str(page_a.id)
+        db.add(
+            CommentReplyRule(
+                workspace_id=ws_a_id,
+                facebook_page_id=page_a.id,
+                name="For price",
+                keyword="price",
+                reply_text="Please inbox us for price!",
+                priority=100,
+                is_enabled=True,
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(
+        "app.services.comment_automation_service.fetch_page_recent_comments",
+        lambda _pid, _tok, **_kw: [
+            {
+                "fb_page_id": "PAGE_SYNC",
+                "field": "feed",
+                "verb": "add",
+                "fb_comment_id": "SYNC_C1",
+                "fb_post_id": "PAGE_SYNC_POST_1",
+                "parent_comment_id": None,
+                "sender_id": "TESTER_1",
+                "sender_name": "Tester",
+                "message": "price?",
+                "comment_created_at": datetime.now(timezone.utc),
+            },
+            {
+                "fb_page_id": "PAGE_SYNC",
+                "field": "feed",
+                "verb": "add",
+                "fb_comment_id": "SYNC_C_OWN",
+                "fb_post_id": "PAGE_SYNC_POST_1",
+                "parent_comment_id": None,
+                "sender_id": "PAGE_SYNC",
+                "sender_name": "MJ Demo Store",
+                "message": "price from page",
+                "comment_created_at": datetime.now(timezone.utc),
+            },
+        ],
+    )
+    replies_sent = []
+    monkeypatch.setattr(
+        "app.services.comment_automation_service.reply_to_comment",
+        lambda cid, _tok, msg: (replies_sent.append((cid, msg)) or {"id": f"R_{cid}"}),
+    )
+
+    # First sync adds both, replies to SYNC_C1, skips own Page comment
+    r1 = client.post("/api/v1/comments/sync", headers={"Authorization": f"Bearer {tok_a}"})
+    assert r1.status_code == 200
+    j1 = r1.json()
+    assert j1["fetched"] == 2
+    assert j1["new_comments"] == 2
+    assert j1["replied"] == 1
+    assert j1["skipped"] == 1
+    assert len(replies_sent) == 1
+
+    # Second sync sees both already stored -> 0 new, 0 duplicate replies
+    r2 = client.post("/api/v1/comments/sync", headers={"Authorization": f"Bearer {tok_a}"})
+    assert r2.status_code == 200
+    assert r2.json()["new_comments"] == 0
+    assert len(replies_sent) == 1
+
+    # Cross-workspace isolation: Customer B cannot sync Customer A's page
+    assert (
+        client.post(
+            f"/api/v1/comments/sync?page_id={page_a_id}",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        ).status_code
+        == 404
+    )

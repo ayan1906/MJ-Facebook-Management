@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import get_current_user
 from app.database.session import get_db
 from app.models.comment import Comment
@@ -14,6 +15,7 @@ from app.models.user import User
 from app.services.comment_automation_service import (
     retry_failed_comment,
     send_manual_comment_reply,
+    sync_comments_for_page,
 )
 
 router = APIRouter(prefix="/comments", tags=["comments"])
@@ -99,6 +101,44 @@ def list_comments(
         "page": page,
         "page_size": page_size,
     }
+
+
+@router.post("/sync")
+def sync_workspace_comments(
+    page_id: Optional[uuid.UUID] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fetch real recent comments from connected Facebook Pages via Graph API and process rules."""
+    stmt = select(FacebookPage).where(
+        FacebookPage.workspace_id == current_user.workspace_id,
+        FacebookPage.is_connected.is_(True),
+    )
+    if page_id is not None:
+        stmt = stmt.where(FacebookPage.id == page_id)
+
+    pages = db.scalars(stmt).all()
+    if page_id is not None and not pages:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Connected Facebook Page not found in your workspace.",
+        )
+
+    settings = get_settings()
+    totals = {"fetched": 0, "new_comments": 0, "replied": 0, "skipped": 0, "failed": 0}
+    results = []
+    for p in pages:
+        res = sync_comments_for_page(
+            db,
+            p,
+            post_limit=settings.meta_comment_sync_post_limit,
+            comment_limit=settings.meta_comment_sync_comment_limit,
+        )
+        results.append(res)
+        for k in totals:
+            totals[k] += int(res.get(k) or 0)
+
+    return {**totals, "pages": results}
 
 
 @router.post("/{comment_id}/reply")

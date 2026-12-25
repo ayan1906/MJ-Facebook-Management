@@ -9,6 +9,13 @@ export const automationApi = {
   listComments: (params = {}, options = {}) =>
     apiClient.get('/api/v1/comments', { params, ...options }).then((r) => r.data),
 
+  syncComments: (pageId) =>
+    apiClient
+      .post('/api/v1/comments/sync', null, {
+        params: pageId && pageId !== 'all' ? { page_id: pageId } : undefined,
+      })
+      .then((r) => r.data),
+
   replyToComment: (commentId, message) =>
     apiClient.post(`/api/v1/comments/${commentId}/reply`, { message }).then((r) => r.data),
 

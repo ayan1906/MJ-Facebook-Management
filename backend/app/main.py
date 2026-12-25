@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.health import router as health_router
 from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
+from app.services.comment_automation_service import comment_sync_monitor_loop
 from app.services.token_health_service import token_health_monitor_loop
 
 logging.basicConfig(
@@ -18,18 +19,21 @@ logging.basicConfig(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Run lightweight periodic Page token health monitoring while the API is active."""
+    """Run lightweight periodic Page token health and comment sync monitors."""
     settings = get_settings()
     stop_event = asyncio.Event()
-    task = None
+    tasks = []
     if settings.meta_health_monitor_enabled and settings.is_meta_oauth_configured:
-        task = asyncio.create_task(token_health_monitor_loop(stop_event))
+        tasks.append(asyncio.create_task(token_health_monitor_loop(stop_event)))
+    if settings.meta_comment_sync_enabled and settings.is_meta_oauth_configured:
+        tasks.append(asyncio.create_task(comment_sync_monitor_loop(stop_event)))
     try:
         yield
     finally:
         stop_event.set()
-        if task is not None:
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             try:
                 await task
             except asyncio.CancelledError:

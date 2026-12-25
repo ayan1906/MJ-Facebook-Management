@@ -377,6 +377,72 @@ def fetch_comment_details(fb_comment_id: str, page_access_token: str) -> dict[st
     }
 
 
+def fetch_page_recent_comments(
+    fb_page_id: str,
+    page_access_token: str,
+    *,
+    post_limit: int = 10,
+    comment_limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Fetch recent comments from published Page posts via Meta Graph API.
+
+    Serves as a real-data polling fallback when Meta suppresses webhooks
+    (for example while an app is unpublished / pending Business Verification).
+    """
+    url = f"{_graph_base_url()}/{fb_page_id}/published_posts"
+    params = {
+        "fields": (
+            f"id,created_time,"
+            f"comments.order(reverse_chronological).limit({comment_limit})"
+            "{id,message,created_time,from{id,name},parent{id}}"
+        ),
+        "limit": post_limit,
+        "access_token": page_access_token,
+    }
+    data = _get_json_with_retry(
+        url,
+        params,
+        "Failed to fetch recent Facebook Page comments from Meta.",
+    )
+    results: list[dict[str, Any]] = []
+    for post in data.get("data") or []:
+        post_id = str(post.get("id") or "").strip() or None
+        comments_block = post.get("comments") or {}
+        for cm in comments_block.get("data") or []:
+            comment_id = str(cm.get("id") or "").strip()
+            if not comment_id:
+                continue
+            sender = cm.get("from") if isinstance(cm.get("from"), dict) else {}
+            parent = cm.get("parent") if isinstance(cm.get("parent"), dict) else {}
+            created_dt = None
+            raw_ct = cm.get("created_time")
+            if isinstance(raw_ct, str) and raw_ct.strip():
+                try:
+                    # Meta returns ISO offsets like +0000
+                    normalized_ct = raw_ct.strip().replace("Z", "+00:00")
+                    if len(normalized_ct) >= 5 and normalized_ct[-5] in {"+", "-"} and normalized_ct[-3] != ":":
+                        normalized_ct = normalized_ct[:-2] + ":" + normalized_ct[-2:]
+                    created_dt = datetime.fromisoformat(normalized_ct)
+                except ValueError:
+                    created_dt = None
+
+            results.append(
+                {
+                    "fb_page_id": fb_page_id,
+                    "field": "feed",
+                    "verb": "add",
+                    "fb_comment_id": comment_id,
+                    "fb_post_id": post_id,
+                    "parent_comment_id": str(parent.get("id") or "").strip() or None,
+                    "sender_id": str(sender.get("id") or "").strip() or None,
+                    "sender_name": str(sender.get("name") or "").strip() or None,
+                    "message": str(cm.get("message") or ""),
+                    "comment_created_at": created_dt,
+                }
+            )
+    return results
+
+
 def reply_to_comment(
     fb_comment_id: str,
     page_access_token: str,

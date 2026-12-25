@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     meta_webhook_verify_token: str = ""
     meta_health_monitor_enabled: bool = True
     meta_health_check_interval_minutes: int = 360
+    meta_comment_sync_enabled: bool = True
+    meta_comment_sync_interval_seconds: int = 60
+    meta_comment_sync_post_limit: int = 10
+    meta_comment_sync_comment_limit: int = 25
 
     model_config = SettingsConfigDict(
         env_file=".env",
