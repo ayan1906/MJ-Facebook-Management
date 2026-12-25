@@ -9,6 +9,7 @@ from app.api.health import router as health_router
 from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
 from app.services.comment_automation_service import comment_sync_monitor_loop
+from app.services.messenger_automation_service import messenger_sync_monitor_loop
 from app.services.token_health_service import token_health_monitor_loop
 
 logging.basicConfig(
@@ -27,6 +28,8 @@ async def lifespan(_app: FastAPI):
         tasks.append(asyncio.create_task(token_health_monitor_loop(stop_event)))
     if settings.meta_comment_sync_enabled and settings.is_meta_oauth_configured:
         tasks.append(asyncio.create_task(comment_sync_monitor_loop(stop_event)))
+    if settings.meta_messenger_sync_enabled and settings.is_meta_oauth_configured:
+        tasks.append(asyncio.create_task(messenger_sync_monitor_loop(stop_event)))
     try:
         yield
     finally:

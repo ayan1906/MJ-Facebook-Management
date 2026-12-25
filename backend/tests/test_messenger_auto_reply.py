@@ -566,3 +566,93 @@ def test_messenger_workspace_isolation_and_real_alerts(messenger_env, monkeypatc
     assert retry_resp.status_code == 200
     assert retry_resp.json()["delivery_status"] == "sent"
     assert "SECRET_MESSENGER_PAGE_TOKEN" not in retry_resp.text
+
+
+def test_graph_api_messenger_sync_dedup_and_latest_only_reply(messenger_env, monkeypatch):
+    SessionLocal, make_token, _settings = messenger_env
+    now = datetime.now(timezone.utc)
+    sent = []
+
+    def fake_fetch(_fb_page_id, _tok, conv_limit=15, message_limit=10):
+        return [
+            {
+                "thread_id": "t_100",
+                "psid": "PSID_SYNC_1",
+                "customer_name": "Sync User",
+                "messages": [
+                    {
+                        "meta_message_id": "m_old_cust",
+                        "is_from_page": False,
+                        "sender_id": "PSID_SYNC_1",
+                        "text": "hello old",
+                        "attachments": [],
+                        "event_timestamp": now - timedelta(minutes=10),
+                    },
+                    {
+                        "meta_message_id": "m_latest_cust",
+                        "is_from_page": False,
+                        "sender_id": "PSID_SYNC_1",
+                        "text": "hello now",
+                        "attachments": [],
+                        "event_timestamp": now - timedelta(minutes=1),
+                    },
+                ],
+            }
+        ]
+
+    monkeypatch.setattr(
+        "app.services.messenger_automation_service.fetch_page_recent_messenger_conversations",
+        fake_fetch,
+    )
+    monkeypatch.setattr(
+        "app.services.messenger_automation_service.send_messenger_message",
+        lambda pid, _tok, psid, text: (sent.append((pid, psid, text)) or {"message_id": f"out_{len(sent)}"}),
+    )
+
+    client = TestClient(app)
+    tok = make_token(str(uuid.uuid4()), "sync@example.com")
+    headers = {"Authorization": f"Bearer {tok}"}
+    ws_id = uuid.UUID(client.get("/api/v1/auth/me", headers=headers).json()["workspace"]["id"])
+
+    with SessionLocal() as db:
+        page = _seed_messenger_page(db, ws_id, "PAGE_SYNC")
+        rs = db.scalar(select(ReplySetting).where(ReplySetting.workspace_id == ws_id))
+        if rs is None:
+            db.add(ReplySetting(workspace_id=ws_id, messenger_auto_reply=True))
+        else:
+            rs.messenger_auto_reply = True
+        db.add(
+            MessengerReplyRule(
+                workspace_id=ws_id,
+                facebook_page_id=page.id,
+                name="Greeting",
+                keyword="hello",
+                reply_text="Hi there! How can we help?",
+                match_type="contains",
+                priority=100,
+                is_enabled=True,
+            )
+        )
+        db.commit()
+
+    # First sync: saves BOTH unseen customer messages, auto-replies ONLY to the latest one
+    r1 = client.post("/api/v1/messenger/sync", headers=headers)
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["new_messages"] == 2
+    assert body1["replied"] == 1
+    assert len(sent) == 1
+    assert sent[0] == ("PAGE_SYNC", "PSID_SYNC_1", "Hi there! How can we help?")
+
+    # Second sync: strictly idempotent (0 new messages, 0 duplicate replies)
+    r2 = client.post("/api/v1/messenger/sync", headers=headers)
+    assert r2.status_code == 200
+    assert r2.json()["new_messages"] == 0
+    assert r2.json()["replied"] == 0
+    assert len(sent) == 1
+
+    # Verify customer name from Graph participants was saved
+    convs = client.get("/api/v1/messenger/conversations", headers=headers).json()
+    assert convs["total"] == 1
+    assert convs["items"][0]["customer_name"] == "Sync User"
+

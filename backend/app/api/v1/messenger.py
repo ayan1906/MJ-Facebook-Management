@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import get_current_user
 from app.database.session import get_db
 from app.models.facebook_page import FacebookPage
@@ -20,6 +21,7 @@ from app.services.messenger_automation_service import (
     is_within_messaging_window,
     retry_failed_messenger_message,
     send_manual_messenger_reply,
+    sync_messenger_for_page,
 )
 
 router = APIRouter(prefix="/messenger", tags=["messenger"])
@@ -151,6 +153,44 @@ def _serialize_rule(rule: MessengerReplyRule) -> dict[str, Any]:
         "is_enabled": rule.is_enabled,
         "created_at": rule.created_at.isoformat(),
         "updated_at": rule.updated_at.isoformat(),
+    }
+
+
+@router.post("/sync")
+def sync_messenger_messages(
+    page_id: Optional[uuid.UUID] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fetch real recent Messenger conversations from Meta Graph API for the workspace."""
+    settings = get_settings()
+    stmt = select(FacebookPage).where(
+        FacebookPage.workspace_id == current_user.workspace_id,
+        FacebookPage.is_connected.is_(True),
+    )
+    if page_id is not None:
+        stmt = stmt.where(FacebookPage.id == page_id)
+    pages = db.scalars(stmt).all()
+    if page_id is not None and not pages:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Facebook Page not found in your workspace.",
+        )
+
+    results = [
+        sync_messenger_for_page(
+            db,
+            p,
+            conv_limit=settings.meta_messenger_sync_conv_limit,
+            message_limit=settings.meta_messenger_sync_message_limit,
+        )
+        for p in pages
+    ]
+    return {
+        "pages": results,
+        "new_messages": sum(int(r.get("new_messages") or 0) for r in results),
+        "replied": sum(int(r.get("replied") or 0) for r in results),
+        "failed": sum(int(r.get("failed") or 0) for r in results),
     }
 
 

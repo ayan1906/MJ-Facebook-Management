@@ -9,11 +9,13 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.encryption import TokenEncryptionError, decrypt_token
 from app.database.session import SessionLocal
 from app.integrations.meta_graph import (
     MetaGraphError,
     fetch_messenger_user_profile,
+    fetch_page_recent_messenger_conversations,
     get_page_webhook_subscriptions,
     send_messenger_message,
     subscribe_page_webhooks,
@@ -41,6 +43,10 @@ MESSENGER_WEBHOOK_FIELDS = [
 ]
 
 MESSAGING_WINDOW_HOURS = 24
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _parse_ms_timestamp(value: Any) -> datetime | None:
@@ -384,6 +390,7 @@ def _get_or_create_conversation(
     psid: str,
     *,
     enrich_profile: bool = True,
+    known_name: str | None = None,
 ) -> MessengerConversation:
     conv = db.scalar(
         select(MessengerConversation).where(
@@ -392,6 +399,8 @@ def _get_or_create_conversation(
         )
     )
     if conv is not None:
+        if known_name and conv.customer_name == "Messenger User":
+            conv.customer_name = known_name[:150]
         return conv
 
     fb_thread_id = f"{page.fb_page_id}:{psid}"
@@ -401,10 +410,12 @@ def _get_or_create_conversation(
     if conv is not None:
         if not conv.psid:
             conv.psid = psid
+        if known_name and conv.customer_name == "Messenger User":
+            conv.customer_name = known_name[:150]
         return conv
 
-    customer_name = "Messenger User"
-    if enrich_profile and page.encrypted_page_access_token:
+    customer_name = (known_name or "").strip()[:150] or "Messenger User"
+    if customer_name == "Messenger User" and enrich_profile and page.encrypted_page_access_token:
         try:
             tok = decrypt_token(page.encrypted_page_access_token)
             prof = fetch_messenger_user_profile(psid, tok)
@@ -734,9 +745,10 @@ def process_messenger_event(
         return None
 
     # Update conversation timestamps (customer event opens/resets the 24-hour window)
-    conv.last_message_at = event_ts
-    if conv.last_customer_message_at is None or event_ts > conv.last_customer_message_at:
-        conv.last_customer_message_at = event_ts
+    ev_utc = _ensure_utc(event_ts)
+    conv.last_message_at = ev_utc
+    if conv.last_customer_message_at is None or ev_utc > _ensure_utc(conv.last_customer_message_at):
+        conv.last_customer_message_at = ev_utc
     conv.last_message_preview = _safe_preview(incoming.body)
     conv.unread_count = (conv.unread_count or 0) + 1
     conv.status = "waiting"
@@ -887,3 +899,252 @@ def process_stored_messenger_webhook_event(webhook_event_id: uuid.UUID) -> None:
             ev.error_message = str(exc)
             ev.processed_at = datetime.now(timezone.utc)
             db.commit()
+
+
+def sync_messenger_for_page(
+    db: Session,
+    page: FacebookPage,
+    *,
+    conv_limit: int = 15,
+    message_limit: int = 10,
+) -> dict[str, Any]:
+    """Fetch real recent Messenger conversations from Meta Graph API and process new messages.
+
+    Only triggers auto-reply on the single latest message of a thread when it is:
+    - from the customer (not the Page),
+    - genuinely new (mid not already in DB), and
+    - within Meta's 24-hour standard messaging window.
+    """
+    summary = {
+        "page_id": str(page.id),
+        "page_name": page.name,
+        "conversations_checked": 0,
+        "new_messages": 0,
+        "replied": 0,
+        "failed": 0,
+        "error": None,
+    }
+    if not page.encrypted_page_access_token or not page.is_connected:
+        summary["error"] = "Page is not actively connected."
+        return summary
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+    except TokenEncryptionError:
+        summary["error"] = "Stored Page authorization could not be decrypted."
+        return summary
+
+    try:
+        threads = fetch_page_recent_messenger_conversations(
+            page.fb_page_id,
+            token,
+            conv_limit=conv_limit,
+            message_limit=message_limit,
+        )
+    except MetaGraphError as exc:
+        logger.warning(
+            "messenger_sync_fetch_failed page=%s category=%s code=%s",
+            page.fb_page_id,
+            exc.category,
+            exc.code,
+        )
+        summary["error"] = str(exc)
+        return summary
+
+    summary["conversations_checked"] = len(threads)
+    if not threads:
+        return summary
+
+    all_mids = [
+        m["meta_message_id"]
+        for th in threads
+        for m in th.get("messages") or []
+        if m.get("meta_message_id")
+    ]
+    existing_mids = (
+        set(
+            db.scalars(
+                select(MessengerMessage.meta_message_id).where(
+                    MessengerMessage.meta_message_id.in_(all_mids)
+                )
+            ).all()
+        )
+        if all_mids
+        else set()
+    )
+
+    now = datetime.now(timezone.utc)
+    for th in threads:
+        msgs = th.get("messages") or []
+        if not msgs:
+            continue
+        psid = th["psid"]
+        customer_name = th.get("customer_name") or "Messenger User"
+        latest_msg = msgs[-1]
+        latest_mid = latest_msg["meta_message_id"]
+
+        # Persist any earlier unseen messages (and Page-sent messages) without firing spam replies
+        for m in msgs:
+            mid = m["meta_message_id"]
+            if mid in existing_mids:
+                continue
+            is_latest_customer = (
+                mid == latest_mid and not m["is_from_page"]
+            )
+            if is_latest_customer:
+                # Handled below via process_messenger_event so auto-reply rules run cleanly
+                continue
+
+            conv = _get_or_create_conversation(
+                db,
+                page,
+                psid,
+                enrich_profile=False,
+                known_name=customer_name,
+            )
+            ev_ts = m.get("event_timestamp") or now
+            body_text = str(m.get("text") or "")
+            atts = m.get("attachments") or []
+            row = MessengerMessage(
+                workspace_id=page.workspace_id,
+                facebook_page_id=page.id,
+                conversation_id=conv.id,
+                meta_message_id=mid,
+                sender_type="agent" if m["is_from_page"] else "customer",
+                message_type="text" if body_text else ("attachment" if atts else "text"),
+                body=body_text or ("(attachment)" if atts else ""),
+                attachments_json=json.dumps(atts) if atts else None,
+                reply_mode="manual" if m["is_from_page"] else "incoming",
+                delivery_status="sent" if m["is_from_page"] else "received",
+                event_timestamp=ev_ts,
+            )
+            db.add(row)
+            try:
+                with db.begin_nested():
+                    db.flush()
+                ev_utc = _ensure_utc(ev_ts)
+                if conv.last_message_at is None or ev_utc >= _ensure_utc(conv.last_message_at):
+                    conv.last_message_at = ev_utc
+                    conv.last_message_preview = _safe_preview(row.body)
+                    if m["is_from_page"]:
+                        conv.status = "replied"
+                if not m["is_from_page"] and (
+                    conv.last_customer_message_at is None
+                    or ev_utc > _ensure_utc(conv.last_customer_message_at)
+                ):
+                    conv.last_customer_message_at = ev_utc
+                existing_mids.add(mid)
+                summary["new_messages"] += 1
+            except IntegrityError:
+                existing_mids.add(mid)
+        db.commit()
+
+        # Process the latest message ONLY if it's a genuinely new customer message
+        if latest_mid not in existing_mids and not latest_msg["is_from_page"]:
+            ev_data = {
+                "fb_page_id": page.fb_page_id,
+                "field": "messages",
+                "verb": "message",
+                "psid": psid,
+                "recipient_id": page.fb_page_id,
+                "meta_message_id": latest_mid,
+                "message_type": "text" if latest_msg.get("text") else "attachment",
+                "text": str(latest_msg.get("text") or ""),
+                "postback_payload": None,
+                "attachments": latest_msg.get("attachments") or [],
+                "event_timestamp": latest_msg.get("event_timestamp") or now,
+            }
+            saved_in = process_messenger_event(db, ev_data, enrich_profile=False)
+            if saved_in is not None:
+                existing_mids.add(latest_mid)
+                summary["new_messages"] += 1
+                # Ensure customer display name from Graph participants is stored
+                if customer_name != "Messenger User":
+                    conv = db.scalar(
+                        select(MessengerConversation).where(
+                            MessengerConversation.id == saved_in.conversation_id
+                        )
+                    )
+                    if conv is not None and conv.customer_name == "Messenger User":
+                        conv.customer_name = customer_name[:150]
+                        db.commit()
+                # Count whether an outgoing reply was created right after this inbound message
+                out = db.scalar(
+                    select(MessengerMessage)
+                    .where(
+                        MessengerMessage.conversation_id == saved_in.conversation_id,
+                        MessengerMessage.sender_type == "bot",
+                        MessengerMessage.created_at >= saved_in.created_at,
+                    )
+                    .order_by(MessengerMessage.created_at.desc())
+                    .limit(1)
+                )
+                if out is not None:
+                    if out.delivery_status == "sent":
+                        summary["replied"] += 1
+                    elif out.delivery_status == "failed":
+                        summary["failed"] += 1
+
+    if summary["new_messages"] > 0:
+        logger.info(
+            "messenger_sync_done page=%s convs=%d new=%d replied=%d failed=%d",
+            page.fb_page_id,
+            summary["conversations_checked"],
+            summary["new_messages"],
+            summary["replied"],
+            summary["failed"],
+        )
+    return summary
+
+
+def run_periodic_messenger_sync() -> int:
+    """Poll connected Pages for real new Messenger conversations when webhooks are unavailable."""
+    settings = get_settings()
+    if not settings.is_meta_oauth_configured or SessionLocal is None:
+        return 0
+
+    total_new = 0
+    with SessionLocal() as db:
+        pages = db.scalars(
+            select(FacebookPage).where(
+                FacebookPage.is_connected.is_(True),
+                FacebookPage.connection_status == "connected",
+                FacebookPage.token_is_valid.is_not(False),
+                FacebookPage.encrypted_page_access_token.is_not(None),
+            )
+        ).all()
+
+        for page in pages:
+            try:
+                res = sync_messenger_for_page(
+                    db,
+                    page,
+                    conv_limit=settings.meta_messenger_sync_conv_limit,
+                    message_limit=settings.meta_messenger_sync_message_limit,
+                )
+                total_new += int(res.get("new_messages") or 0)
+            except Exception:
+                logger.exception("Unexpected error during Messenger sync for page %s", page.id)
+
+    return total_new
+
+
+async def messenger_sync_monitor_loop(stop_event) -> None:
+    """Lightweight asyncio loop syncing real Messenger messages periodically."""
+    import asyncio
+
+    interval = max(30, get_settings().meta_messenger_sync_interval_seconds)
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=15)
+    except asyncio.TimeoutError:
+        pass
+
+    while not stop_event.is_set():
+        try:
+            await asyncio.to_thread(run_periodic_messenger_sync)
+        except Exception:
+            logger.exception("Messenger sync monitor iteration failed.")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            continue

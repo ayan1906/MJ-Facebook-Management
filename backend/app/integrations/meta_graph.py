@@ -537,3 +537,115 @@ def fetch_messenger_user_profile(psid: str, page_access_token: str) -> dict[str,
     return {"name": full_name or None}
 
 
+def fetch_page_recent_messenger_conversations(
+    fb_page_id: str,
+    page_access_token: str,
+    *,
+    conv_limit: int = 15,
+    message_limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Fetch recent Messenger conversations & messages from Meta Graph API.
+
+    Serves as a real-data polling fallback when Meta suppresses webhooks
+    (e.g. while an app is unpublished / pending Business Verification).
+    """
+    url = f"{_graph_base_url()}/{fb_page_id}/conversations"
+    params = {
+        "platform": "messenger",
+        "fields": (
+            f"id,updated_time,participants,"
+            f"messages.limit({message_limit}){{id,created_time,from,to,message,attachments}}"
+        ),
+        "limit": conv_limit,
+        "access_token": page_access_token,
+    }
+    data = _get_json_with_retry(
+        url,
+        params,
+        "Failed to fetch recent Messenger conversations from Meta.",
+    )
+    results: list[dict[str, Any]] = []
+    for conv in data.get("data") or []:
+        thread_id = str(conv.get("id") or "").strip()
+        if not thread_id:
+            continue
+        participants = (conv.get("participants") or {}).get("data") or []
+        customer_psid = None
+        customer_name = None
+        for part in participants:
+            pid = str(part.get("id") or "").strip()
+            if pid and pid != str(fb_page_id):
+                customer_psid = pid
+                customer_name = str(part.get("name") or "").strip() or None
+                break
+
+        raw_msgs = (conv.get("messages") or {}).get("data") or []
+        parsed_msgs: list[dict[str, Any]] = []
+        for m in raw_msgs:
+            mid = str(m.get("id") or "").strip()
+            if not mid:
+                continue
+            sender = m.get("from") if isinstance(m.get("from"), dict) else {}
+            sender_id = str(sender.get("id") or "").strip()
+            is_from_page = bool(sender_id and sender_id == str(fb_page_id))
+            if not is_from_page and sender_id:
+                customer_psid = customer_psid or sender_id
+                customer_name = customer_name or (str(sender.get("name") or "").strip() or None)
+
+            raw_att = (
+                (m.get("attachments") or {}).get("data")
+                if isinstance(m.get("attachments"), dict)
+                else []
+            )
+            atts: list[dict[str, Any]] = []
+            for a in (raw_att or [])[:10]:
+                if not isinstance(a, dict):
+                    continue
+                item: dict[str, Any] = {"type": str(a.get("mime_type") or a.get("type") or "file")}
+                if isinstance(a.get("name"), str):
+                    item["title"] = a["name"][:160]
+                if isinstance(a.get("file_url"), str):
+                    item["url"] = a["file_url"]
+                atts.append(item)
+
+            created_dt = None
+            raw_ct = m.get("created_time")
+            if isinstance(raw_ct, str) and raw_ct.strip():
+                try:
+                    norm = raw_ct.strip().replace("Z", "+00:00")
+                    if len(norm) >= 5 and norm[-5] in {"+", "-"} and norm[-3] != ":":
+                        norm = norm[:-2] + ":" + norm[-2:]
+                    created_dt = datetime.fromisoformat(norm)
+                except ValueError:
+                    created_dt = None
+
+            parsed_msgs.append(
+                {
+                    "meta_message_id": mid,
+                    "is_from_page": is_from_page,
+                    "sender_id": sender_id or None,
+                    "text": str(m.get("message") or ""),
+                    "attachments": atts,
+                    "event_timestamp": created_dt,
+                }
+            )
+
+        if not customer_psid:
+            continue
+
+        # Sort oldest -> newest so thread state & latest-message check stay exact
+        parsed_msgs.sort(
+            key=lambda x: x["event_timestamp"].timestamp() if x["event_timestamp"] else 0.0
+        )
+        results.append(
+            {
+                "thread_id": thread_id,
+                "psid": customer_psid,
+                "customer_name": customer_name or "Messenger User",
+                "messages": parsed_msgs,
+            }
+        )
+    return results
+
+
+

@@ -43,6 +43,7 @@ export default function MessengerInboxPage() {
   const [searchInput, setSearchInput] = useState('')
   const [messageInput, setMessageInput] = useState('')
   const [actionError, setActionError] = useState('')
+  const [syncNotice, setSyncNotice] = useState('')
 
   const pagesQuery = useQuery({
     queryKey: ['customer', user?.id, 'pages'],
@@ -80,6 +81,32 @@ export default function MessengerInboxPage() {
     refetchInterval: 15_000,
     refetchIntervalInBackground: false,
     refetchOnReconnect: true,
+  })
+
+  const syncMutation = useMutation({
+    mutationFn: () => messengerApi.syncMessages(selectedPage),
+    onSuccess: (res) => {
+      setActionError('')
+      const newCount = Number(res?.new_messages || 0)
+      const repliedCount = Number(res?.replied || 0)
+      setSyncNotice(
+        newCount > 0
+          ? `Synced ${newCount} new message${newCount === 1 ? '' : 's'} (${repliedCount} auto-replied).`
+          : 'No new Messenger messages found on Facebook.',
+      )
+      setTimeout(() => setSyncNotice(''), 4000)
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversations'] })
+      if (activeId) {
+        queryClient.invalidateQueries({
+          queryKey: ['customer', user?.id, 'messenger-conversation', activeId],
+        })
+      }
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'alerts'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+    },
+    onError: (err) => {
+      setActionError(err?.response?.data?.detail || 'Failed to sync Messenger messages.')
+    },
   })
 
   const replyMutation = useMutation({
@@ -140,24 +167,48 @@ export default function MessengerInboxPage() {
         title="Messenger Inbox"
         subtitle="Real Facebook Messenger conversations, auto-replies, and manual responses."
         action={
-          <button
-            type="button"
-            disabled={listQuery.isFetching || detailQuery.isFetching}
-            onClick={() => {
-              listQuery.refetch()
-              if (activeId) detailQuery.refetch()
-            }}
-            className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${
-                listQuery.isFetching || detailQuery.isFetching ? 'animate-spin' : ''
-              }`}
-            />
-            <span>Refresh</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={syncMutation.isPending}
+              onClick={() => syncMutation.mutate()}
+              className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncMutation.isPending ? 'animate-spin' : ''}`} />
+              <span>{syncMutation.isPending ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={listQuery.isFetching || detailQuery.isFetching}
+              onClick={() => {
+                listQuery.refetch()
+                if (activeId) detailQuery.refetch()
+              }}
+              className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${
+                  listQuery.isFetching || detailQuery.isFetching ? 'animate-spin' : ''
+                }`}
+              />
+              <span>Refresh</span>
+            </button>
+          </div>
         }
       />
+
+      {syncNotice && (
+        <div
+          className="rounded-xl px-4 py-2.5 text-xs font-medium"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            color: 'var(--text-primary)',
+            border: '1px solid var(--border-subtle)',
+          }}
+        >
+          {syncNotice}
+        </div>
+      )}
 
       {actionError && (
         <div

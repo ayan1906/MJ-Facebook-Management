@@ -4,6 +4,13 @@ export const messengerApi = {
   listConversations: (params = {}, options = {}) =>
     apiClient.get('/api/v1/messenger/conversations', { params, ...options }).then((r) => r.data),
 
+  syncMessages: (pageId) =>
+    apiClient
+      .post('/api/v1/messenger/sync', null, {
+        params: pageId && pageId !== 'all' ? { page_id: pageId } : undefined,
+      })
+      .then((r) => r.data),
+
   getConversation: (conversationId, options = {}) =>
     apiClient
       .get(`/api/v1/messenger/conversations/${conversationId}`, options)
