@@ -66,12 +66,37 @@ def resolve_reply_mode(
     return "auto_reply"
 
 
-def build_comment_context(comment: Comment) -> list[dict[str, str]]:
-    """Build bounded optional context for a Facebook comment reply."""
-    post_title = (comment.post_title or "").strip()
-    if not post_title:
-        return []
-    return [{"role": "user", "content": f"Post topic: {post_title[:240]}"}]
+def build_comment_context(
+    comment: Comment,
+    *,
+    post_text: str | None = None,
+    parent_comment_text: str | None = None,
+) -> list[dict[str, str]]:
+    """Build bounded post-aware context for a natural, non-generic Facebook comment reply."""
+    sections: list[str] = []
+    caption = (post_text or comment.post_title or "").strip()
+    if caption:
+        sections.append(f"Facebook post caption:\n{caption[:1000]}")
+    else:
+        sections.append(
+            "Facebook post caption: (not available — respond only to the comment without inventing post details)"
+        )
+
+    parent_text = (parent_comment_text or "").strip()
+    if parent_text:
+        sections.append(f"Parent comment being replied to:\n{parent_text[:350]}")
+
+    customer_name = (comment.customer_name or "").strip()
+    if customer_name and customer_name.lower() != "facebook user":
+        sections.append(f"Commenter name: {customer_name[:80]}")
+
+    sections.append(
+        "Context guidance: Reply directly to what the user said in relation to this exact post. "
+        "Keep it natural, warm, and human like a real Page admin in the same language as the commenter "
+        "(Bangla, Banglish, or English). Avoid robotic or generic AI phrases. "
+        "Never invent prices, specs, or promises not stated in the post caption."
+    )
+    return [{"role": "user", "content": "\n\n".join(sections)[:1500]}]
 
 
 def build_messenger_context(

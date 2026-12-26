@@ -17,6 +17,7 @@ from app.integrations.meta_graph import (
     MetaGraphError,
     fetch_comment_details,
     fetch_page_recent_comments,
+    fetch_post_context,
     get_page_webhook_subscriptions,
     reply_to_comment,
     subscribe_page_webhooks,
@@ -141,6 +142,15 @@ def parse_timestamp(value: Any) -> datetime | None:
     return None
 
 
+def _short_post_title(post_text: str | None, limit: int = 255) -> str | None:
+    cleaned = " ".join((post_text or "").split())
+    if not cleaned:
+        return None
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 3].rstrip() + "..."
+
+
 def parse_page_feed_comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract supported Facebook Page feed comment events from an official Meta webhook payload."""
     if str(payload.get("object") or "").lower() != "page":
@@ -170,6 +180,10 @@ def parse_page_feed_comment_events(payload: dict[str, Any]) -> list[dict[str, An
 
             post_obj = val.get("post") if isinstance(val.get("post"), dict) else {}
             post_id = str(val.get("post_id") or post_obj.get("id") or "").strip() or None
+            post_text = (
+                str(post_obj.get("message") or post_obj.get("story") or val.get("post_message") or "").strip()
+                or None
+            )
 
             sender_obj = val.get("from") if isinstance(val.get("from"), dict) else {}
             sender_id = str(sender_obj.get("id") or val.get("sender_id") or "").strip() or None
@@ -190,6 +204,7 @@ def parse_page_feed_comment_events(payload: dict[str, Any]) -> list[dict[str, An
                     "verb": verb,
                     "fb_comment_id": comment_id,
                     "fb_post_id": post_id,
+                    "post_text": post_text,
                     "parent_comment_id": str(val.get("parent_id") or "").strip() or None,
                     "sender_id": sender_id,
                     "sender_name": sender_name,
@@ -516,6 +531,8 @@ def process_comment_event(
     sender_id = event_data.get("sender_id")
     sender_name = event_data.get("sender_name")
     parent_id = event_data.get("parent_comment_id")
+    parent_comment_text = (event_data.get("parent_comment_text") or "").strip() or None
+    post_text = (event_data.get("post_text") or "").strip() or None
     comment_created_at = event_data.get("comment_created_at")
 
     if enrich_from_meta and (not message or not sender_id) and page.encrypted_page_access_token:
@@ -526,6 +543,7 @@ def process_comment_event(
             sender_id = sender_id or details.get("sender_id")
             sender_name = sender_name or details.get("sender_name")
             parent_id = parent_id or details.get("parent_comment_id")
+            parent_comment_text = parent_comment_text or details.get("parent_comment_text")
             if comment_created_at is None:
                 comment_created_at = parse_timestamp(details.get("created_time"))
         except (TokenEncryptionError, MetaGraphError) as exc:
@@ -537,6 +555,7 @@ def process_comment_event(
         fb_comment_id=fb_comment_id,
         fb_post_id=event_data.get("fb_post_id"),
         parent_comment_id=parent_id,
+        post_title=_short_post_title(post_text),
         sender_id=sender_id,
         customer_name=sender_name or "Facebook User",
         comment_text=message,
@@ -607,6 +626,17 @@ def process_comment_event(
         return comment
 
     if effective_mode == "ai_reply":
+        # Fetch full post caption on-demand for webhook events so AI replies are post-aware
+        if enrich_from_meta and not post_text and comment.fb_post_id and page.encrypted_page_access_token:
+            try:
+                tok = decrypt_token(page.encrypted_page_access_token)
+                post_ctx = fetch_post_context(comment.fb_post_id, tok)
+                post_text = (post_ctx.get("post_text") or "").strip() or None
+                if post_text and not comment.post_title:
+                    comment.post_title = _short_post_title(post_text)
+            except (TokenEncryptionError, MetaGraphError) as exc:
+                logger.warning("Could not fetch post context for %s: %s", comment.fb_post_id, exc)
+
         # Transition to processing before AI generation to reduce duplicate risk
         comment.reply_status = "processing"
         comment.reply_mode = "ai_reply"
@@ -618,7 +648,11 @@ def process_comment_event(
             channel="comment",
             user_message=message,
             reply_setting=reply_setting,
-            context_messages=build_comment_context(comment),
+            context_messages=build_comment_context(
+                comment,
+                post_text=post_text,
+                parent_comment_text=parent_comment_text,
+            ),
             max_output_tokens=DEFAULT_COMMENT_MAX_OUTPUT_TOKENS,
         )
         comment.ai_provider = ai_res.provider

@@ -360,11 +360,31 @@ def get_page_webhook_subscriptions(fb_page_id: str, page_access_token: str) -> l
     return sorted(fields)
 
 
+def fetch_post_context(fb_post_id: str, page_access_token: str) -> dict[str, Any]:
+    """Retrieve Facebook post caption/story text from Meta Graph API for AI comment grounding."""
+    post_id = (fb_post_id or "").strip()
+    if not post_id:
+        return {"post_text": None}
+    url = f"{_graph_base_url()}/{post_id}"
+    params = {
+        "fields": "id,message,story",
+        "access_token": page_access_token,
+    }
+    data = _get_json_with_retry(
+        url,
+        params,
+        "Failed to retrieve Facebook post context from Meta.",
+        retries=1,
+    )
+    text = (data.get("message") or data.get("story") or "").strip()
+    return {"post_text": text or None}
+
+
 def fetch_comment_details(fb_comment_id: str, page_access_token: str) -> dict[str, Any]:
-    """Retrieve comment text, author, created_time, and parent ID from Meta Graph API."""
+    """Retrieve comment text, author, created_time, and parent comment from Meta Graph API."""
     url = f"{_graph_base_url()}/{fb_comment_id}"
     params = {
-        "fields": "id,message,from{id,name},created_time,parent{id}",
+        "fields": "id,message,from{id,name},created_time,parent{id,message}",
         "access_token": page_access_token,
     }
     data = _get_json_with_retry(url, params, "Failed to retrieve comment details from Meta.")
@@ -377,6 +397,7 @@ def fetch_comment_details(fb_comment_id: str, page_access_token: str) -> dict[st
         "sender_name": sender.get("name"),
         "created_time": data.get("created_time"),
         "parent_comment_id": str(parent.get("id")) if parent.get("id") else None,
+        "parent_comment_text": (parent.get("message") or "").strip() or None,
     }
 
 
@@ -395,9 +416,9 @@ def fetch_page_recent_comments(
     url = f"{_graph_base_url()}/{fb_page_id}/published_posts"
     params = {
         "fields": (
-            f"id,created_time,"
+            f"id,message,story,created_time,"
             f"comments.order(reverse_chronological).limit({comment_limit})"
-            "{id,message,created_time,from{id,name},parent{id}}"
+            "{id,message,created_time,from{id,name},parent{id,message}}"
         ),
         "limit": post_limit,
         "access_token": page_access_token,
@@ -410,6 +431,7 @@ def fetch_page_recent_comments(
     results: list[dict[str, Any]] = []
     for post in data.get("data") or []:
         post_id = str(post.get("id") or "").strip() or None
+        post_text = (post.get("message") or post.get("story") or "").strip() or None
         comments_block = post.get("comments") or {}
         for cm in comments_block.get("data") or []:
             comment_id = str(cm.get("id") or "").strip()
@@ -436,7 +458,9 @@ def fetch_page_recent_comments(
                     "verb": "add",
                     "fb_comment_id": comment_id,
                     "fb_post_id": post_id,
+                    "post_text": post_text,
                     "parent_comment_id": str(parent.get("id") or "").strip() or None,
+                    "parent_comment_text": (parent.get("message") or "").strip() or None,
                     "sender_id": str(sender.get("id") or "").strip() or None,
                     "sender_name": str(sender.get("name") or "").strip() or None,
                     "message": str(cm.get("message") or ""),
