@@ -1,68 +1,237 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus, Receipt } from 'lucide-react'
+import { AlertTriangle, Check, RefreshCw, Search, Settings2 } from 'lucide-react'
 import EmptyState from '../../components/EmptyState'
+import Modal from '../../components/Modal'
 import PageHeader from '../../components/PageHeader'
+import StatCard from '../../components/StatCard'
 import StatusBadge from '../../components/StatusBadge'
 import { TableSkeleton } from '../../components/TableSkeleton'
 import { useAuth } from '../../hooks/useAuth'
 import { STALE_TIME } from '../../lib/queryClient'
 import { adminApi } from '../../services/adminApi'
 
-export default function AdminBillingPage({ initialTab = 'plans', title = 'Billing & Plans' }) {
+function formatBdt(amount) {
+  const num = Number(amount ?? 0)
+  return `৳${num.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+}
+
+function formatDate(iso) {
+  if (!iso) return '—'
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return '—'
+  return dt.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+function methodLabel(code) {
+  if (code === 'bkash') return 'bKash'
+  if (code === 'nagad') return 'Nagad'
+  if (code === 'ific_bank') return 'IFIC Bank Transfer'
+  return code || '—'
+}
+
+function statusBadgeType(status) {
+  if (status === 'approved' || status === 'active') return 'connected'
+  if (status === 'pending') return 'pending'
+  if (status === 'rejected' || status === 'expired' || status === 'cancelled') return 'failed'
+  return 'neutral'
+}
+
+export default function AdminBillingPage({ initialTab = 'payments', title = 'Admin Billing' }) {
   const { user } = useAuth()
   const queryClient = useQueryClient()
-  const [tab, setTab] = useState(initialTab)
-  const [newPlan, setNewPlan] = useState({ code: '', name: '', daily_reply_limit: 500 })
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['admin', user?.id, 'billing'],
-    queryFn: async ({ signal }) => {
-      const [p, s] = await Promise.all([
-        adminApi.listPlans({ signal }),
-        adminApi.listSubscriptions(undefined, { signal }),
-      ])
-      return { plans: p.items || [], subscriptions: s.items || [] }
-    },
+  const normalizedInitial =
+    initialTab === 'subscriptions' ? 'payments' : initialTab === 'plans' ? 'plans' : initialTab
+  const [tab, setTab] = useState(normalizedInitial)
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [methodFilter, setMethodFilter] = useState('all')
+  const [searchTxn, setSearchTxn] = useState('')
+  const [errorMsg, setErrorMsg] = useState('')
+  const [notice, setNotice] = useState('')
+
+  // Review modal state
+  const [selectedPaymentId, setSelectedPaymentId] = useState(null)
+  const [adminNote, setAdminNote] = useState('')
+  const [rejectionReason, setRejectionReason] = useState('')
+
+  // Payment method edit state
+  const [editingMethod, setEditingMethod] = useState(null)
+  const [methodDraft, setMethodDraft] = useState({})
+
+  const overviewQuery = useQuery({
+    queryKey: ['admin', user?.id, 'business-overview'],
+    queryFn: ({ signal }) => adminApi.getBusinessOverview({ signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const paymentsQuery = useQuery({
+    queryKey: ['admin', user?.id, 'billing-payments', statusFilter, methodFilter, searchTxn],
+    queryFn: ({ signal }) =>
+      adminApi.listAdminPayments(
+        {
+          ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
+          ...(methodFilter !== 'all' ? { payment_method: methodFilter } : {}),
+          ...(searchTxn.trim() ? { search: searchTxn.trim() } : {}),
+          page: 1,
+          page_size: 50,
+        },
+        { signal },
+      ),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const detailQuery = useQuery({
+    queryKey: ['admin', user?.id, 'billing-payment-detail', selectedPaymentId],
+    queryFn: ({ signal }) => adminApi.getAdminPaymentDetail(selectedPaymentId, { signal }),
+    enabled: Boolean(selectedPaymentId),
+  })
+
+  const methodsQuery = useQuery({
+    queryKey: ['admin', user?.id, 'billing-payment-methods'],
+    queryFn: ({ signal }) => adminApi.listAdminPaymentMethods({ signal }),
     staleTime: STALE_TIME.SETTINGS,
   })
 
-  const createPlanMutation = useMutation({
-    mutationFn: (payload) => adminApi.createPlan(payload),
-    onSuccess: () => {
-      setNewPlan({ code: '', name: '', daily_reply_limit: 500 })
-      queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing'] })
-    },
+  const plansQuery = useQuery({
+    queryKey: ['admin', user?.id, 'billing-plans'],
+    queryFn: ({ signal }) => adminApi.listBillingPlans({ signal }),
+    staleTime: STALE_TIME.SETTINGS,
   })
 
-  const toggleSubMutation = useMutation({
-    mutationFn: ({ id, status }) => adminApi.updateSubscription(id, { status }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing'] })
-    },
-  })
-
-  const plans = data?.plans || []
-  const subscriptions = data?.subscriptions || []
-
-  function handleCreatePlan(e) {
-    e.preventDefault()
-    if (!newPlan.code.trim() || !newPlan.name.trim()) return
-    createPlanMutation.mutate(newPlan)
+  function invalidateBilling() {
+    queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-payments'] })
+    queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-payment-detail'] })
+    queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-payment-methods'] })
+    queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-plans'] })
+    queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'business-overview'] })
   }
+
+  const approveMutation = useMutation({
+    mutationFn: ({ id, note }) => adminApi.approveAdminPayment(id, note),
+    onSuccess: (res) => {
+      setErrorMsg('')
+      setNotice(res?.message || 'Payment approved and subscription activated.')
+      setAdminNote('')
+      invalidateBilling()
+    },
+    onError: (err) => setErrorMsg(err?.response?.data?.detail || 'Failed to approve payment.'),
+  })
+
+  const rejectMutation = useMutation({
+    mutationFn: ({ id, reason, note }) =>
+      adminApi.rejectAdminPayment(id, { rejection_reason: reason, admin_note: note || null }),
+    onSuccess: (res) => {
+      setErrorMsg('')
+      setNotice(res?.message || 'Payment rejected.')
+      setRejectionReason('')
+      setAdminNote('')
+      invalidateBilling()
+    },
+    onError: (err) => setErrorMsg(err?.response?.data?.detail || 'Failed to reject payment.'),
+  })
+
+  const updateMethodMutation = useMutation({
+    mutationFn: ({ code, payload }) => adminApi.updateAdminPaymentMethod(code, payload),
+    onSuccess: () => {
+      setErrorMsg('')
+      setNotice('Payment method settings updated.')
+      setEditingMethod(null)
+      setMethodDraft({})
+      invalidateBilling()
+    },
+    onError: (err) =>
+      setErrorMsg(err?.response?.data?.detail || 'Failed to update payment method.'),
+  })
+
+  const ov = overviewQuery.data?.overview || {}
+  const rev = overviewQuery.data?.revenue || {}
+  const payments = paymentsQuery.data?.items || []
+  const paymentDetail = detailQuery.data || null
+  const methods = methodsQuery.data?.items || []
+  const plans = plansQuery.data?.items || []
 
   return (
     <div className="space-y-5">
       <PageHeader
         title={title}
-        subtitle="Manage subscription plans, limits, and customer subscription statuses."
+        subtitle="Review manual payments, configure bKash/Nagad/IFIC accounts, and inspect plan catalog."
+        action={
+          <button
+            type="button"
+            onClick={invalidateBilling}
+            className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        }
       />
 
+      {/* Payment Overview KPIs (Real DB Data) */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
+        <StatCard label="Pending" value={ov.pending_payments ?? 0} />
+        <StatCard label="Approved" value={ov.approved_payments ?? 0} />
+        <StatCard label="Rejected" value={ov.rejected_payments ?? 0} />
+        <StatCard label="Verified Revenue" value={formatBdt(rev.total_verified_revenue ?? 0)} />
+        <StatCard label="Active Subs" value={ov.active_subscriptions ?? 0} />
+        <StatCard label="Expired Subs" value={ov.expired_subscriptions ?? 0} />
+      </div>
+
+      {errorMsg && (
+        <div
+          className="flex items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs font-medium"
+          style={{ backgroundColor: 'var(--bg-offwhite)', color: 'var(--text-on-offwhite)' }}
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMsg('')}
+            className="rounded border border-current px-2 py-0.5 text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {notice && (
+        <div
+          className="flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <Check className="h-4 w-4 shrink-0" />
+            <span>{notice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotice('')}
+            className="text-[11px] underline cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b pb-3" style={{ borderColor: 'var(--border-subtle)' }}>
         {[
-          { id: 'plans', label: 'Subscription Plans' },
-          { id: 'subscriptions', label: 'Customer Subscriptions' },
-          { id: 'payments', label: 'Payment History' },
+          { id: 'payments', label: 'Payment Queue' },
+          { id: 'methods', label: 'Payment Methods' },
+          { id: 'plans', label: 'Plan Overview' },
         ].map((item) => (
           <button
             key={item.id}
@@ -77,116 +246,470 @@ export default function AdminBillingPage({ initialTab = 'plans', title = 'Billin
         ))}
       </div>
 
-      {isLoading && !data ? (
-        <TableSkeleton rows={4} columns={4} />
-      ) : tab === 'plans' ? (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <form onSubmit={handleCreatePlan} className="mj-surface space-y-3 rounded-xl p-4 lg:col-span-4 self-start">
-            <h2 className="text-sm font-semibold">Create Plan</h2>
-            <input
-              type="text"
-              value={newPlan.code}
-              onChange={(e) => setNewPlan((s) => ({ ...s, code: e.target.value }))}
-              placeholder="Plan code (e.g. growth)"
-              required
-              className="mj-input w-full rounded-lg px-3 py-1.5 text-sm"
-            />
-            <input
-              type="text"
-              value={newPlan.name}
-              onChange={(e) => setNewPlan((s) => ({ ...s, name: e.target.value }))}
-              placeholder="Plan name"
-              required
-              className="mj-input w-full rounded-lg px-3 py-1.5 text-sm"
-            />
-            <input
-              type="number"
-              value={newPlan.daily_reply_limit}
-              onChange={(e) => setNewPlan((s) => ({ ...s, daily_reply_limit: Number(e.target.value) }))}
-              min={1}
-              required
-              className="mj-input w-full rounded-lg px-3 py-1.5 text-sm"
-            />
-            <button
-              type="submit"
-              disabled={createPlanMutation.isPending}
-              className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+      {tab === 'payments' && (
+        <div className="space-y-4">
+          <div className="mj-surface flex flex-col gap-3 rounded-xl p-3 sm:flex-row sm:items-center">
+            <div className="relative flex-1">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5"
+                style={{ color: 'var(--text-muted)' }}
+              />
+              <input
+                type="text"
+                value={searchTxn}
+                onChange={(e) => setSearchTxn(e.target.value)}
+                placeholder="Search Transaction ID..."
+                className="mj-input w-full rounded-lg py-1.5 pl-8 pr-3 text-xs"
+              />
+            </div>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              aria-label="Filter payment status"
+              className="mj-input rounded-lg px-3 py-1.5 text-xs"
             >
-              <Plus className="h-3.5 w-3.5" />
-              Add Plan
-            </button>
-          </form>
+              <option value="all">All Statuses</option>
+              <option value="pending">Pending</option>
+              <option value="approved">Approved</option>
+              <option value="rejected">Rejected</option>
+            </select>
+            <select
+              value={methodFilter}
+              onChange={(e) => setMethodFilter(e.target.value)}
+              aria-label="Filter payment method"
+              className="mj-input rounded-lg px-3 py-1.5 text-xs"
+            >
+              <option value="all">All Methods</option>
+              <option value="bkash">bKash</option>
+              <option value="nagad">Nagad</option>
+              <option value="ific_bank">IFIC Bank Transfer</option>
+            </select>
+          </div>
 
-          <div className="space-y-3 lg:col-span-8">
-            {plans.length === 0 ? (
-              <EmptyState icon={Receipt} title="No plans configured" description="Create your first subscription plan on the left." />
-            ) : (
-              plans.map((p) => (
-                <div key={p.id} className="mj-surface flex items-center justify-between rounded-xl p-4">
-                  <div>
-                    <p className="text-sm font-semibold">{p.name}</p>
-                    <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                      Code: {p.code} · Limit: {p.daily_reply_limit} replies/day
+          {paymentsQuery.isLoading && !paymentsQuery.data ? (
+            <TableSkeleton rows={4} columns={6} />
+          ) : payments.length === 0 ? (
+            <EmptyState
+              title="No manual payments found"
+              description="Submitted customer payments matching your filters will appear here."
+            />
+          ) : (
+            <div className="mj-surface overflow-x-auto rounded-xl p-4">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                    <th className="py-2 pr-3 font-medium">Workspace / Customer</th>
+                    <th className="py-2 pr-3 font-medium">Plan</th>
+                    <th className="py-2 pr-3 font-medium">Amount</th>
+                    <th className="py-2 pr-3 font-medium">Method</th>
+                    <th className="py-2 pr-3 font-medium">Transaction ID</th>
+                    <th className="py-2 pr-3 font-medium">Proof</th>
+                    <th className="py-2 pr-3 font-medium">Submitted</th>
+                    <th className="py-2 pr-3 font-medium">Status</th>
+                    <th className="py-2 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {payments.map((p) => (
+                    <tr key={p.id} className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <td className="py-2.5 pr-3">
+                        <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {p.workspace_name || '—'}
+                        </p>
+                        <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {p.customer?.email || '—'}
+                        </p>
+                      </td>
+                      <td className="py-2.5 pr-3" style={{ color: 'var(--text-primary)' }}>
+                        {p.plan?.name || '—'}
+                      </td>
+                      <td className="py-2.5 pr-3 font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {formatBdt(p.amount)}
+                      </td>
+                      <td className="py-2.5 pr-3" style={{ color: 'var(--text-secondary)' }}>
+                        {methodLabel(p.payment_method)}
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-[11px]" style={{ color: 'var(--text-primary)' }}>
+                        {p.transaction_id}
+                      </td>
+                      <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
+                        {p.has_proof ? 'Key attached' : 'None'}
+                      </td>
+                      <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
+                        {formatDate(p.submitted_at)}
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <StatusBadge status={statusBadgeType(p.status)} label={p.status} />
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedPaymentId(p.id)
+                            setAdminNote('')
+                            setRejectionReason('')
+                          }}
+                          className="mj-btn-secondary rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                        >
+                          {p.status === 'pending' ? 'Review' : 'Details'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'methods' && (
+        <div className="space-y-3">
+          {methodsQuery.isLoading && !methodsQuery.data ? (
+            <TableSkeleton rows={3} columns={3} />
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              {methods.map((m) => (
+                <div key={m.method_code} className="mj-surface flex flex-col justify-between rounded-xl p-4 space-y-3">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {m.display_name}
+                      </h3>
+                      <StatusBadge
+                        status={m.is_enabled && m.is_configured ? 'connected' : 'disconnected'}
+                        label={m.is_enabled ? 'Enabled' : 'Disabled'}
+                      />
+                    </div>
+                    <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Code: <span className="font-mono">{m.method_code}</span> · Order {m.sort_order}
                     </p>
+                    <div className="mj-surface-subtle rounded-lg p-2.5 text-xs space-y-1">
+                      <p style={{ color: 'var(--text-muted)' }}>Account Identifier</p>
+                      <p className="font-mono font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {m.account_identifier || 'Not configured'}
+                      </p>
+                      <p className="pt-1" style={{ color: 'var(--text-muted)' }}>
+                        Instructions
+                      </p>
+                      <p style={{ color: 'var(--text-secondary)' }}>
+                        {m.instructions || 'No instructions set yet.'}
+                      </p>
+                    </div>
                   </div>
-                  <StatusBadge status={p.is_active ? 'success' : 'disconnected'} label={p.is_active ? 'Active' : 'Inactive'} />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingMethod(m)
+                      setMethodDraft({
+                        display_name: m.display_name || '',
+                        account_identifier: m.account_identifier || '',
+                        instructions: m.instructions || '',
+                        sort_order: m.sort_order ?? 0,
+                        is_enabled: Boolean(m.is_enabled),
+                      })
+                    }}
+                    className="mj-btn-secondary inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                    Configure
+                  </button>
                 </div>
-              ))
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'plans' && (
+        <div className="space-y-3">
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            Read-only overview of the live SubscriptionPlan catalog (no plan price editing endpoint
+            exists for this new catalog yet).
+          </p>
+          {plansQuery.isLoading && !plansQuery.data ? (
+            <TableSkeleton rows={4} columns={4} />
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+              {plans.map((p) => (
+                <div key={p.id} className="mj-surface rounded-xl p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      {p.name}
+                    </h3>
+                    <StatusBadge status={p.is_active ? 'connected' : 'disconnected'} label={`${p.active_subscribers} active`} />
+                  </div>
+                  <p className="text-xl font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    {formatBdt(p.monthly_price)}
+                    <span className="text-xs font-normal" style={{ color: 'var(--text-muted)' }}>
+                      /month
+                    </span>
+                  </p>
+                  <ul className="space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                    <li>Pages: {p.limits?.pages === -1 ? 'Unlimited' : p.limits?.pages}</li>
+                    <li>Comments/day: {p.limits?.comments_per_day === -1 ? 'Unlimited' : p.limits?.comments_per_day}</li>
+                    <li>Messenger/day: {p.limits?.messenger_per_day === -1 ? 'Unlimited' : p.limits?.messenger_per_day}</li>
+                    <li>Team members: {p.limits?.team_members === -1 ? 'Unlimited' : p.limits?.team_members}</li>
+                    <li>Scheduled posts/mo: {p.limits?.scheduled_posts_per_month === -1 ? 'Unlimited' : p.limits?.scheduled_posts_per_month}</li>
+                    <li>Automation rules: {p.limits?.automation_rules === -1 ? 'Unlimited' : p.limits?.automation_rules}</li>
+                    <li>History days: {p.limits?.reply_history_days}</li>
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Payment Review Modal */}
+      <Modal
+        open={Boolean(selectedPaymentId)}
+        title="Payment Review"
+        onClose={() => setSelectedPaymentId(null)}
+      >
+        {detailQuery.isLoading || !paymentDetail ? (
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            Loading payment details...
+          </p>
+        ) : (
+          <div className="space-y-4 text-xs">
+            <div className="mj-surface-subtle grid grid-cols-2 gap-2.5 rounded-lg p-3">
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Workspace</p>
+                <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {paymentDetail.workspace_name || '—'}
+                </p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Customer</p>
+                <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {paymentDetail.customer?.email || '—'}
+                </p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Plan &amp; Amount</p>
+                <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {paymentDetail.plan?.name} · {formatBdt(paymentDetail.amount)}
+                </p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Method</p>
+                <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {methodLabel(paymentDetail.payment_method)}
+                </p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Transaction ID</p>
+                <p className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  {paymentDetail.transaction_id}
+                </p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Sender Ref</p>
+                <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {paymentDetail.sender_reference || '—'}
+                </p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Status</p>
+                <StatusBadge status={statusBadgeType(paymentDetail.status)} label={paymentDetail.status} />
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Proof Key</p>
+                <p className="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                  {paymentDetail.payment_proof_storage_key || 'None'}
+                </p>
+              </div>
+            </div>
+
+            {paymentDetail.status === 'pending' ? (
+              <div className="space-y-3">
+                <div>
+                  <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    Admin Review Note (required to approve)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={adminNote}
+                    onChange={(e) => setAdminNote(e.target.value)}
+                    placeholder="e.g. Verified in merchant statement..."
+                    className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    Rejection Reason (required to reject — visible to customer)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={rejectionReason}
+                    onChange={(e) => setRejectionReason(e.target.value)}
+                    placeholder="e.g. Transaction ID not found or amount mismatch..."
+                    className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+                  />
+                </div>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      rejectMutation.isPending ||
+                      approveMutation.isPending ||
+                      !rejectionReason.trim()
+                    }
+                    onClick={() =>
+                      rejectMutation.mutate({
+                        id: paymentDetail.id,
+                        reason: rejectionReason.trim(),
+                        note: adminNote.trim(),
+                      })
+                    }
+                    className="mj-btn-secondary rounded-lg px-3.5 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {rejectMutation.isPending ? 'Rejecting...' : 'Reject Payment'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      approveMutation.isPending ||
+                      rejectMutation.isPending ||
+                      !adminNote.trim()
+                    }
+                    onClick={() =>
+                      approveMutation.mutate({
+                        id: paymentDetail.id,
+                        note: adminNote.trim(),
+                      })
+                    }
+                    className="mj-btn-primary rounded-lg px-3.5 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {approveMutation.isPending ? 'Approving...' : 'Approve & Activate'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mj-surface-subtle rounded-lg p-3 space-y-1">
+                <p style={{ color: 'var(--text-muted)' }}>
+                  Reviewed: {formatDate(paymentDetail.reviewed_at)} by {paymentDetail.reviewer_email || '—'}
+                </p>
+                {paymentDetail.admin_note && (
+                  <p style={{ color: 'var(--text-secondary)' }}>
+                    <strong>Admin Note:</strong> {paymentDetail.admin_note}
+                  </p>
+                )}
+                {paymentDetail.rejection_reason && (
+                  <p style={{ color: 'var(--text-secondary)' }}>
+                    <strong>Rejection Reason:</strong> {paymentDetail.rejection_reason}
+                  </p>
+                )}
+              </div>
             )}
           </div>
-        </div>
-      ) : tab === 'subscriptions' ? (
-        subscriptions.length === 0 ? (
-          <EmptyState icon={Receipt} title="No customer subscriptions" description="Workspace subscriptions will appear here." />
-        ) : (
-          <div className="mj-surface overflow-x-auto rounded-xl">
-            <table className="min-w-full divide-y text-left text-sm" style={{ borderColor: 'var(--border-subtle)' }}>
-              <thead className="text-[11px] uppercase" style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-muted)' }}>
-                <tr>
-                  <th className="px-4 py-3">Workspace</th>
-                  <th className="px-4 py-3">Plan</th>
-                  <th className="px-4 py-3">Daily Limit</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-                {subscriptions.map((sub) => (
-                  <tr key={sub.id} style={{ borderColor: 'var(--border-subtle)' }}>
-                    <td className="px-4 py-3 font-medium">{sub.workspace_name || sub.workspace_id}</td>
-                    <td className="px-4 py-3 text-xs capitalize">{sub.plan_name}</td>
-                    <td className="px-4 py-3 text-xs">{sub.daily_reply_limit}</td>
-                    <td className="px-4 py-3">
-                      <StatusBadge status={sub.status === 'active' ? 'success' : 'failed'} label={sub.status} />
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <button
-                        type="button"
-                        disabled={toggleSubMutation.isPending}
-                        onClick={() =>
-                          toggleSubMutation.mutate({
-                            id: sub.id,
-                            status: sub.status === 'active' ? 'suspended' : 'active',
-                          })
-                        }
-                        className="mj-btn-secondary rounded-lg px-2.5 py-1 text-xs cursor-pointer"
-                      >
-                        {sub.status === 'active' ? 'Suspend' : 'Activate'}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )
-      ) : (
-        <EmptyState
-          icon={Receipt}
-          title="Payment gateway not yet connected"
-          description="Payment history will appear here once payment gateway integration is enabled in a future phase."
-        />
-      )}
+        )}
+      </Modal>
+
+      {/* Edit Payment Method Modal */}
+      <Modal
+        open={Boolean(editingMethod)}
+        title={editingMethod ? `Configure ${editingMethod.display_name}` : 'Configure Payment Method'}
+        onClose={() => setEditingMethod(null)}
+      >
+        {editingMethod && (
+          <form
+            className="space-y-3 text-xs"
+            onSubmit={(e) => {
+              e.preventDefault()
+              updateMethodMutation.mutate({
+                code: editingMethod.method_code,
+                payload: {
+                  display_name: methodDraft.display_name?.trim(),
+                  account_identifier: methodDraft.account_identifier?.trim() || null,
+                  instructions: methodDraft.instructions?.trim() || null,
+                  sort_order: Number(methodDraft.sort_order) || 0,
+                  is_enabled: Boolean(methodDraft.is_enabled),
+                },
+              })
+            }}
+          >
+            <div>
+              <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Display Name
+              </label>
+              <input
+                type="text"
+                required
+                value={methodDraft.display_name || ''}
+                onChange={(e) => setMethodDraft((d) => ({ ...d, display_name: e.target.value }))}
+                className="mj-input w-full rounded-lg px-3 py-1.5 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Account Identifier (phone / merchant / bank account)
+              </label>
+              <input
+                type="text"
+                value={methodDraft.account_identifier || ''}
+                onChange={(e) =>
+                  setMethodDraft((d) => ({ ...d, account_identifier: e.target.value }))
+                }
+                placeholder="Enter your real account number or merchant ID"
+                className="mj-input w-full rounded-lg px-3 py-1.5 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Customer Payment Instructions
+              </label>
+              <textarea
+                rows={3}
+                value={methodDraft.instructions || ''}
+                onChange={(e) => setMethodDraft((d) => ({ ...d, instructions: e.target.value }))}
+                placeholder="Explain how customers should send the exact monthly BDT amount..."
+                className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  Sort Order
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={methodDraft.sort_order ?? 0}
+                  onChange={(e) => setMethodDraft((d) => ({ ...d, sort_order: e.target.value }))}
+                  className="mj-input w-full rounded-lg px-3 py-1.5 text-xs"
+                />
+              </div>
+              <label className="flex items-center gap-2 self-end pb-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(methodDraft.is_enabled)}
+                  onChange={(e) => setMethodDraft((d) => ({ ...d, is_enabled: e.target.checked }))}
+                />
+                <span style={{ color: 'var(--text-primary)' }}>Enabled for customers</span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditingMethod(null)}
+                className="mj-btn-secondary rounded-lg px-3 py-1.5 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={updateMethodMutation.isPending}
+                className="mj-btn-primary rounded-lg px-4 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+              >
+                {updateMethodMutation.isPending ? 'Saving...' : 'Save Configuration'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   )
 }

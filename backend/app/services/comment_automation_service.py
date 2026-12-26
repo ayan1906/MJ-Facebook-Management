@@ -20,6 +20,7 @@ from app.integrations.meta_graph import (
     fetch_post_context,
     get_page_webhook_subscriptions,
     reply_to_comment,
+    send_private_reply_for_comment,
     subscribe_page_webhooks,
 )
 from app.models.comment import Comment
@@ -35,6 +36,11 @@ from app.services.ai_reply_service import (
     resolve_reply_mode,
 )
 from app.services.contact_capture_service import upsert_customer_contact_from_event
+from app.services.usage_service import (
+    SubscriptionLimitExceededError,
+    enforce_usage_limit,
+    increment_usage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,35 +222,210 @@ def parse_page_feed_comment_events(payload: dict[str, Any]) -> list[dict[str, An
     return events
 
 
+def _rule_matches_comment(rule: CommentReplyRule, normalized_text: str) -> bool:
+    """Return True if rule matches comment_text (supports 'any' and comma-separated keywords)."""
+    if (rule.match_type or "keyword").lower() == "any":
+        return True
+    if not normalized_text:
+        return False
+    raw_kw = rule.keyword or ""
+    parts = [" ".join(part.split()).lower() for part in raw_kw.split(",")]
+    return any(kw and kw in normalized_text for kw in parts)
+
+
+def match_post_specific_rule(
+    db: Session,
+    workspace_id: uuid.UUID,
+    facebook_page_id: uuid.UUID,
+    fb_post_id: str | None,
+    comment_text: str,
+) -> CommentReplyRule | None:
+    """Return highest-priority enabled rule targeting a specific Facebook post.
+
+    Keyword rules beat catch-all 'any' rules at the same priority.
+    """
+    post_id = (fb_post_id or "").strip()
+    if not post_id:
+        return None
+    normalized = " ".join((comment_text or "").split()).lower()
+
+    rules = list(
+        db.scalars(
+            select(CommentReplyRule)
+            .where(
+                CommentReplyRule.workspace_id == workspace_id,
+                CommentReplyRule.is_enabled.is_(True),
+                CommentReplyRule.fb_post_id == post_id,
+                or_(
+                    CommentReplyRule.facebook_page_id.is_(None),
+                    CommentReplyRule.facebook_page_id == facebook_page_id,
+                ),
+            )
+            .order_by(CommentReplyRule.priority.desc(), CommentReplyRule.created_at.asc())
+        ).all()
+    )
+    # Prefer specific keyword rules over 'any' catch-all rules at equal priority
+    rules.sort(key=lambda r: (-(r.priority or 0), 1 if (r.match_type or "keyword") == "any" else 0))
+
+    for rule in rules:
+        if _rule_matches_comment(rule, normalized):
+            return rule
+    return None
+
+
 def match_reply_rule(
     db: Session,
     workspace_id: uuid.UUID,
     facebook_page_id: uuid.UUID,
     comment_text: str,
 ) -> CommentReplyRule | None:
-    """Return the highest-priority enabled keyword rule matching comment_text (case-insensitive)."""
+    """Return the highest-priority enabled all-post rule matching comment_text (case-insensitive)."""
     normalized = " ".join((comment_text or "").split()).lower()
     if not normalized:
         return None
 
-    rules = db.scalars(
-        select(CommentReplyRule)
-        .where(
-            CommentReplyRule.workspace_id == workspace_id,
-            CommentReplyRule.is_enabled.is_(True),
-            or_(
-                CommentReplyRule.facebook_page_id.is_(None),
-                CommentReplyRule.facebook_page_id == facebook_page_id,
-            ),
-        )
-        .order_by(CommentReplyRule.priority.desc(), CommentReplyRule.created_at.asc())
-    ).all()
+    rules = list(
+        db.scalars(
+            select(CommentReplyRule)
+            .where(
+                CommentReplyRule.workspace_id == workspace_id,
+                CommentReplyRule.is_enabled.is_(True),
+                or_(
+                    CommentReplyRule.fb_post_id.is_(None),
+                    CommentReplyRule.fb_post_id == "",
+                ),
+                or_(
+                    CommentReplyRule.facebook_page_id.is_(None),
+                    CommentReplyRule.facebook_page_id == facebook_page_id,
+                ),
+            )
+            .order_by(CommentReplyRule.priority.desc(), CommentReplyRule.created_at.asc())
+        ).all()
+    )
+    rules.sort(key=lambda r: (-(r.priority or 0), 1 if (r.match_type or "keyword") == "any" else 0))
 
     for rule in rules:
-        kw = " ".join((rule.keyword or "").split()).lower()
-        if kw and kw in normalized:
+        if _rule_matches_comment(rule, normalized):
             return rule
     return None
+
+
+def _send_private_reply_for_comment(
+    db: Session,
+    page: FacebookPage,
+    comment: Comment,
+    message_text: str,
+    *,
+    rule: CommentReplyRule,
+) -> bool:
+    """Send a one-time Messenger private reply (inbox DM) for a comment idempotently."""
+    cleaned = (message_text or "").strip()
+    if not cleaned:
+        comment.private_reply_status = "failed"
+        comment.private_reply_error = "Private reply message is empty."
+        db.commit()
+        return False
+
+    if comment.private_reply_id:
+        return True
+
+    if comment.workspace_id != page.workspace_id or not page.encrypted_page_access_token:
+        comment.private_reply_status = "failed"
+        comment.private_reply_error = "Valid Page authorization is required to send inbox replies."
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="failed",
+            reply_mode="private_reply",
+            rule_used=f"{rule.name} (Inbox)",
+            error_message=comment.private_reply_error,
+        )
+        db.commit()
+        return False
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+    except TokenEncryptionError:
+        comment.private_reply_status = "failed"
+        comment.private_reply_error = "Stored Page authorization could not be decrypted."
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="failed",
+            reply_mode="private_reply",
+            rule_used=f"{rule.name} (Inbox)",
+            error_message=comment.private_reply_error,
+        )
+        db.commit()
+        return False
+
+    try:
+        res = send_private_reply_for_comment(
+            page.fb_page_id,
+            token,
+            comment.fb_comment_id,
+            cleaned,
+        )
+    except MetaGraphError as exc:
+        comment.private_reply_status = "failed"
+        comment.private_reply_error = str(exc)
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="failed",
+            reply_mode="private_reply",
+            rule_used=f"{rule.name} (Inbox)",
+            error_message=comment.private_reply_error,
+        )
+        db.commit()
+        logger.warning(
+            "comment_private_reply_failed comment_id=%s workspace=%s rule=%s category=%s",
+            comment.fb_comment_id,
+            comment.workspace_id,
+            rule.name,
+            exc.category,
+        )
+        return False
+
+    comment.private_reply_status = "sent"
+    comment.private_reply_id = res.get("message_id")
+    comment.private_reply_error = None
+    db.add(
+        ReplyLog(
+            workspace_id=comment.workspace_id,
+            facebook_page_id=comment.facebook_page_id,
+            comment_id=comment.id,
+            platform="comment",
+            reply_mode="private_reply",
+            customer_name=comment.customer_name,
+            original_text=comment.comment_text,
+            generated_reply=cleaned,
+            rule_used=f"{rule.name} (Inbox)",
+            meta_reply_id=comment.private_reply_id,
+            status="replied",
+        )
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.error(
+            "comment_private_reply_commit_failed comment_id=%s workspace=%s msg_id=%s",
+            comment.fb_comment_id,
+            comment.workspace_id,
+            res.get("message_id"),
+        )
+        db.refresh(comment)
+        return True
+
+    logger.info(
+        "comment_private_reply_sent comment_id=%s workspace=%s rule=%s msg_id=%s",
+        comment.fb_comment_id,
+        comment.workspace_id,
+        rule.name,
+        comment.private_reply_id,
+    )
+    return True
 
 
 def _record_reply_log(
@@ -356,6 +537,27 @@ def _send_reply_for_comment(
         db.commit()
         return comment
 
+    # Enforce workspace daily comment reply quota BEFORE calling Meta (failed/over-limit sends never consume quota)
+    try:
+        enforce_usage_limit(db, comment.workspace_id, "comments", increment=1)
+    except SubscriptionLimitExceededError as exc:
+        comment.reply_status = "skipped"
+        comment.reply_mode = mode
+        comment.error_message = f"[subscription_limit_exceeded] {exc.message}"
+        comment.processed_at = now
+        _record_reply_log(
+            db,
+            comment=comment,
+            status="skipped",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            rule_used=rule_name,
+            error_message=comment.error_message,
+        )
+        db.commit()
+        return comment
+
     # Transition to processing before external call to reduce duplicate risk
     comment.reply_status = "processing"
     comment.reply_mode = mode
@@ -422,6 +624,8 @@ def _send_reply_for_comment(
         rule_used=rule_name,
         meta_reply_id=comment.meta_reply_id,
     )
+    # Count quota strictly after Meta confirms success (same transaction)
+    increment_usage(db, comment.workspace_id, "comments", amount=1, commit=False)
     try:
         db.commit()
     except SQLAlchemyError:
@@ -643,6 +847,81 @@ def process_comment_event(
         db.commit()
         return comment
 
+    # 1. Post-specific rules run FIRST (supports Inbox DM / Private Reply, Public Reply, or Both)
+    post_rule = match_post_specific_rule(db, page.workspace_id, page.id, comment.fb_post_id, message)
+    if post_rule is not None:
+        action = (post_rule.action_type or "comment_reply").lower()
+        logger.info(
+            "comment_post_rule_matched page=%s workspace=%s post_id=%s comment_id=%s rule=%s action=%s",
+            fb_page_id,
+            page.workspace_id,
+            comment.fb_post_id,
+            fb_comment_id,
+            post_rule.name,
+            action,
+        )
+        if action == "private_reply":
+            comment.matched_rule_id = post_rule.id
+            comment.matched_rule_name = post_rule.name
+            comment.reply_mode = "private_reply"
+            ok = _send_private_reply_for_comment(
+                db,
+                page,
+                comment,
+                post_rule.private_reply_text or "",
+                rule=post_rule,
+            )
+            comment.reply_text = (post_rule.private_reply_text or "").strip() if ok else comment.reply_text
+            comment.reply_status = "replied" if ok else "failed"
+            comment.error_message = None if ok else comment.private_reply_error
+            comment.processed_at = datetime.now(timezone.utc)
+            db.commit()
+            return comment
+
+        if action == "comment_reply":
+            return _send_reply_for_comment(
+                db,
+                page,
+                comment,
+                post_rule.reply_text,
+                mode="auto",
+                log_reply_mode="auto_reply",
+                rule_id=post_rule.id,
+                rule_name=post_rule.name,
+            )
+
+        if action == "both":
+            dm_ok = _send_private_reply_for_comment(
+                db,
+                page,
+                comment,
+                post_rule.private_reply_text or "",
+                rule=post_rule,
+            )
+            custom_public = (post_rule.reply_text or "").strip()
+            if custom_public:
+                return _send_reply_for_comment(
+                    db,
+                    page,
+                    comment,
+                    custom_public,
+                    mode="auto",
+                    log_reply_mode="auto_reply",
+                    rule_id=post_rule.id,
+                    rule_name=post_rule.name,
+                )
+            if effective_mode != "ai_reply":
+                comment.matched_rule_id = post_rule.id
+                comment.matched_rule_name = post_rule.name
+                comment.reply_mode = "private_reply"
+                comment.reply_status = "replied" if dm_ok else "failed"
+                comment.error_message = None if dm_ok else comment.private_reply_error
+                comment.processed_at = datetime.now(timezone.utc)
+                db.commit()
+                return comment
+            # If public reply text is blank and workspace is in AI mode, fall through to post-aware AI reply!
+
+    # 2. Normal flow (all posts without a matching post-specific rule)
     if effective_mode == "ai_reply":
         # Fetch full post caption on-demand for webhook events so AI replies are post-aware
         if enrich_from_meta and not post_text and comment.fb_post_id and page.encrypted_page_access_token:

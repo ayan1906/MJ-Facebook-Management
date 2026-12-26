@@ -65,6 +65,9 @@ class Comment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
         nullable=True,
     )
+    private_reply_status: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    private_reply_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    private_reply_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     processed_at: Mapped[Optional[datetime]] = mapped_column(

@@ -5,6 +5,7 @@ from app.api.v1.admin import (
     analytics,
     announcements,
     automations,
+    billing,
     dashboard,
     pages,
     plans,
@@ -28,6 +29,7 @@ admin_router.include_router(automations.router)
 admin_router.include_router(analytics.router)
 admin_router.include_router(plans.router)
 admin_router.include_router(subscriptions.router)
+admin_router.include_router(billing.router)
 admin_router.include_router(system.router)
 admin_router.include_router(activity_logs.router)
 admin_router.include_router(announcements.router)

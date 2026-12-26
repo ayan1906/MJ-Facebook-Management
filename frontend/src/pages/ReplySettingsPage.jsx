@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'motion/react'
-import { AlertTriangle, Check, Edit2, Plus, Trash2 } from 'lucide-react'
+import { AlertTriangle, Check, Edit2, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import PageHeader from '../components/PageHeader'
 import StatusBadge from '../components/StatusBadge'
 import { TableSkeleton } from '../components/TableSkeleton'
@@ -15,8 +15,13 @@ import { toastVariants } from '../utils/motion'
 
 const EMPTY_COMMENT_RULE = {
   name: '',
+  match_type: 'keyword',
   keyword: '',
+  action_type: 'comment_reply',
   reply_text: '',
+  private_reply_text: '',
+  fb_post_id: '',
+  post_title: '',
   priority: 100,
   facebook_page_id: '',
   is_enabled: true,
@@ -97,6 +102,15 @@ export default function ReplySettingsPage() {
     queryFn: ({ signal }) => automationApi.listRules({ signal }),
     staleTime: STALE_TIME.LIST,
   })
+  const selectedRulePageId = commentRuleForm.facebook_page_id || ''
+  const pagePostsQuery = useQuery({
+    queryKey: ['customer', user?.id, 'page-posts', selectedRulePageId],
+    queryFn: ({ signal }) => pagesApi.listPosts(selectedRulePageId, { limit: 25 }, { signal }),
+    enabled: Boolean(selectedRulePageId) && activeTab === 'comments',
+    staleTime: 60_000,
+    retry: false,
+  })
+  const pagePosts = pagePostsQuery.data?.items || []
 
   // Messenger queries
   const messengerSettingsQuery = useQuery({
@@ -481,31 +495,51 @@ export default function ReplySettingsPage() {
             )}
           </section>
 
-          {/* Comment Keyword Rules */}
+          {/* Comment & Post-to-Inbox Rules */}
           <section className="mj-surface space-y-4 rounded-xl p-4">
             <div>
               <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                Comment Keyword Rules
+                Comment &amp; Post-to-Inbox Rules
               </h2>
               <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                Case-insensitive keyword matching. Higher priority runs first.
+                Target a specific post to send an Inbox DM (Private Reply) on specific keyword(s)
+                or any comment — runs even in AI Reply mode. Other posts continue using normal
+                post-aware AI Reply or Auto-Reply.
               </p>
             </div>
             <form
               onSubmit={(e) => {
                 e.preventDefault()
+                const matchType = commentRuleForm.match_type || 'keyword'
+                const actionType = commentRuleForm.action_type || 'comment_reply'
+                if (!commentRuleForm.name.trim()) {
+                  setErrorMsg('Rule name is required.')
+                  return
+                }
+                if (matchType === 'keyword' && !commentRuleForm.keyword.trim()) {
+                  setErrorMsg('Keyword is required for keyword-based rules.')
+                  return
+                }
+                if (actionType === 'comment_reply' && !commentRuleForm.reply_text.trim()) {
+                  setErrorMsg('Public comment reply text is required.')
+                  return
+                }
                 if (
-                  !commentRuleForm.name.trim() ||
-                  !commentRuleForm.keyword.trim() ||
-                  !commentRuleForm.reply_text.trim()
+                  (actionType === 'private_reply' || actionType === 'both') &&
+                  !commentRuleForm.private_reply_text.trim()
                 ) {
-                  setErrorMsg('Rule name, keyword, and reply text are required.')
+                  setErrorMsg('Inbox DM message is required for private reply rules.')
                   return
                 }
                 const payload = {
                   name: commentRuleForm.name.trim(),
-                  keyword: commentRuleForm.keyword.trim(),
+                  match_type: matchType,
+                  keyword: matchType === 'any' ? '*' : commentRuleForm.keyword.trim(),
+                  action_type: actionType,
                   reply_text: commentRuleForm.reply_text.trim(),
+                  private_reply_text: commentRuleForm.private_reply_text.trim() || null,
+                  fb_post_id: commentRuleForm.fb_post_id.trim() || null,
+                  post_title: commentRuleForm.post_title.trim() || null,
                   priority: Number(commentRuleForm.priority) || 100,
                   is_enabled: Boolean(commentRuleForm.is_enabled),
                   facebook_page_id: commentRuleForm.facebook_page_id || null,
@@ -523,22 +557,20 @@ export default function ReplySettingsPage() {
                   type="text"
                   value={commentRuleForm.name}
                   onChange={(e) => setCommentRuleForm((r) => ({ ...r, name: e.target.value }))}
-                  placeholder="Rule name (e.g. Price inquiry)"
-                  className="mj-input rounded-lg px-3 py-1.5 text-sm"
-                />
-                <input
-                  type="text"
-                  value={commentRuleForm.keyword}
-                  onChange={(e) => setCommentRuleForm((r) => ({ ...r, keyword: e.target.value }))}
-                  placeholder="Keyword (e.g. price)"
+                  placeholder="Rule name (e.g. Eid offer post → Inbox)"
                   className="mj-input rounded-lg px-3 py-1.5 text-sm"
                 />
                 <select
                   value={commentRuleForm.facebook_page_id}
                   onChange={(e) =>
-                    setCommentRuleForm((r) => ({ ...r, facebook_page_id: e.target.value }))
+                    setCommentRuleForm((r) => ({
+                      ...r,
+                      facebook_page_id: e.target.value,
+                      fb_post_id: '',
+                      post_title: '',
+                    }))
                   }
-                  aria-label="Comment rule scope"
+                  aria-label="Comment rule page scope"
                   className="mj-input rounded-lg px-3 py-1.5 text-sm"
                 >
                   <option value="">All Connected Pages</option>
@@ -548,6 +580,42 @@ export default function ReplySettingsPage() {
                     </option>
                   ))}
                 </select>
+
+                <select
+                  value={commentRuleForm.match_type}
+                  onChange={(e) =>
+                    setCommentRuleForm((r) => ({ ...r, match_type: e.target.value }))
+                  }
+                  aria-label="Comment trigger type"
+                  className="mj-input rounded-lg px-3 py-1.5 text-sm"
+                >
+                  <option value="keyword">Trigger: Specific Keyword(s)</option>
+                  <option value="any">Trigger: Any Comment</option>
+                </select>
+
+                <select
+                  value={commentRuleForm.action_type}
+                  onChange={(e) =>
+                    setCommentRuleForm((r) => ({ ...r, action_type: e.target.value }))
+                  }
+                  aria-label="Comment rule action"
+                  className="mj-input rounded-lg px-3 py-1.5 text-sm"
+                >
+                  <option value="comment_reply">Action: Public Comment Reply</option>
+                  <option value="private_reply">Action: Send Inbox DM (Private Reply)</option>
+                  <option value="both">Action: Both (Inbox DM + Public Reply)</option>
+                </select>
+
+                {commentRuleForm.match_type !== 'any' && (
+                  <input
+                    type="text"
+                    value={commentRuleForm.keyword}
+                    onChange={(e) => setCommentRuleForm((r) => ({ ...r, keyword: e.target.value }))}
+                    placeholder="Keywords comma-separated (e.g. price, dam, details)"
+                    className="mj-input rounded-lg px-3 py-1.5 text-sm"
+                  />
+                )}
+
                 <input
                   type="number"
                   min={1}
@@ -558,13 +626,137 @@ export default function ReplySettingsPage() {
                   className="mj-input rounded-lg px-3 py-1.5 text-sm"
                 />
               </div>
-              <textarea
-                rows={2}
-                value={commentRuleForm.reply_text}
-                onChange={(e) => setCommentRuleForm((r) => ({ ...r, reply_text: e.target.value }))}
-                placeholder="Reply message to post on Facebook..."
-                className="mj-input w-full rounded-lg px-3 py-2 text-sm"
-              />
+
+              {/* Specific Post Selector (optional) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    className="text-xs font-medium"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Target Post (optional — leave blank for all posts)
+                  </label>
+                  {selectedRulePageId && (
+                    <button
+                      type="button"
+                      onClick={() => pagePostsQuery.refetch()}
+                      disabled={pagePostsQuery.isFetching}
+                      className="mj-btn-secondary inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${pagePostsQuery.isFetching ? 'animate-spin' : ''}`}
+                      />
+                      <span>Load Posts</span>
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {selectedRulePageId ? (
+                    <select
+                      value={
+                        pagePosts.some((p) => p.id === commentRuleForm.fb_post_id)
+                          ? commentRuleForm.fb_post_id
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const chosen = pagePosts.find((p) => p.id === e.target.value)
+                        setCommentRuleForm((r) => ({
+                          ...r,
+                          fb_post_id: chosen ? chosen.id : '',
+                          post_title: chosen ? (chosen.message || '').slice(0, 120) : '',
+                        }))
+                      }}
+                      aria-label="Select Facebook Post"
+                      className="mj-input rounded-lg px-3 py-1.5 text-sm"
+                    >
+                      <option value="">All Posts (Normal)</option>
+                      {pagePosts.map((post) => {
+                        const snippet = (post.message || '(No caption)').replace(/\s+/g, ' ').slice(0, 60)
+                        return (
+                          <option key={post.id} value={post.id}>
+                            {snippet}
+                          </option>
+                        )
+                      })}
+                    </select>
+                  ) : (
+                    <p
+                      className="self-center text-[11px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Select a Facebook Page above to pick a recent post.
+                    </p>
+                  )}
+                  <input
+                    type="text"
+                    value={commentRuleForm.fb_post_id}
+                    onChange={(e) =>
+                      setCommentRuleForm((r) => ({
+                        ...r,
+                        fb_post_id: e.target.value,
+                        post_title: r.fb_post_id === e.target.value ? r.post_title : '',
+                      }))
+                    }
+                    placeholder="Or paste Facebook Post ID"
+                    className="mj-input rounded-lg px-3 py-1.5 text-sm"
+                  />
+                </div>
+                {selectedRulePageId && pagePostsQuery.isError && (
+                  <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    Could not load recent posts automatically. You can still paste the Post ID above.
+                  </p>
+                )}
+              </div>
+
+              {(commentRuleForm.action_type === 'private_reply' ||
+                commentRuleForm.action_type === 'both') && (
+                <div>
+                  <label
+                    className="mb-1 block text-xs font-medium"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Inbox DM Message (Private Reply)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={commentRuleForm.private_reply_text}
+                    onChange={(e) =>
+                      setCommentRuleForm((r) => ({ ...r, private_reply_text: e.target.value }))
+                    }
+                    placeholder="This message will be sent directly to the commenter's Messenger inbox..."
+                    className="mj-input w-full rounded-lg px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
+
+              {(commentRuleForm.action_type === 'comment_reply' ||
+                commentRuleForm.action_type === 'both') && (
+                <div>
+                  <label
+                    className="mb-1 block text-xs font-medium"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Public Comment Reply{' '}
+                    {commentRuleForm.action_type === 'both'
+                      ? '(optional — leave empty to use post-aware AI Reply)'
+                      : ''}
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={commentRuleForm.reply_text}
+                    onChange={(e) =>
+                      setCommentRuleForm((r) => ({ ...r, reply_text: e.target.value }))
+                    }
+                    placeholder={
+                      commentRuleForm.action_type === 'both'
+                        ? 'Optional public comment reply (e.g. "ইনবক্সে ডিটেইলস পাঠানো হয়েছে!")...'
+                        : 'Reply message to post on Facebook...'
+                    }
+                    className="mj-input w-full rounded-lg px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
+
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
@@ -593,75 +785,110 @@ export default function ReplySettingsPage() {
 
             {commentRules.length === 0 ? (
               <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                No comment keyword rules created yet.
+                No comment rules created yet.
               </p>
             ) : (
               <div className="space-y-2">
-                {commentRules.map((rule) => (
-                  <div
-                    key={rule.id}
-                    className="flex flex-col gap-2 rounded-lg border p-3 sm:flex-row sm:items-start sm:justify-between"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                          {rule.name}
-                        </span>
-                        <StatusBadge
-                          status={rule.is_enabled ? 'connected' : 'disconnected'}
-                          label={rule.is_enabled ? 'Enabled' : 'Disabled'}
-                        />
-                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          Keyword: <strong>{rule.keyword}</strong> · Priority {rule.priority}
-                        </span>
+                {commentRules.map((rule) => {
+                  const actionLabel =
+                    rule.action_type === 'private_reply'
+                      ? 'Inbox DM'
+                      : rule.action_type === 'both'
+                        ? 'Inbox + Reply'
+                        : 'Comment Reply'
+                  return (
+                    <div
+                      key={rule.id}
+                      className="flex flex-col gap-2 rounded-lg border p-3 sm:flex-row sm:items-start sm:justify-between"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {rule.name}
+                          </span>
+                          <StatusBadge
+                            status={rule.is_enabled ? 'connected' : 'disconnected'}
+                            label={rule.is_enabled ? 'Enabled' : 'Disabled'}
+                          />
+                          <StatusBadge status="neutral" label={actionLabel} />
+                          {rule.fb_post_id ? (
+                            <StatusBadge
+                              status="neutral"
+                              label={`Post: ${(rule.post_title || rule.fb_post_id).slice(0, 28)}`}
+                            />
+                          ) : (
+                            <StatusBadge status="neutral" label="All Posts" />
+                          )}
+                        </div>
+                        <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {rule.match_type === 'any' ? (
+                            <>Trigger: <strong>Any comment</strong></>
+                          ) : (
+                            <>Keywords: <strong>{rule.keyword}</strong></>
+                          )}{' '}
+                          · Priority {rule.priority}
+                          {rule.fb_post_id ? ` · ID: ${rule.fb_post_id}` : ''}
+                        </p>
+                        {rule.private_reply_text && (
+                          <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                            <strong>Inbox:</strong> {rule.private_reply_text}
+                          </p>
+                        )}
+                        {rule.reply_text && (
+                          <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                            <strong>Comment:</strong> {rule.reply_text}
+                          </p>
+                        )}
                       </div>
-                      <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                        {rule.reply_text}
-                      </p>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCommentRuleMutation.mutate({
+                              id: rule.id,
+                              payload: { is_enabled: !rule.is_enabled },
+                            })
+                          }
+                          className="mj-btn-secondary rounded-md px-2 py-1 text-[11px] cursor-pointer"
+                        >
+                          {rule.is_enabled ? 'Disable' : 'Enable'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingCommentRuleId(rule.id)
+                            setCommentRuleForm({
+                              name: rule.name,
+                              match_type: rule.match_type || 'keyword',
+                              keyword: rule.match_type === 'any' ? '' : rule.keyword,
+                              action_type: rule.action_type || 'comment_reply',
+                              reply_text: rule.reply_text || '',
+                              private_reply_text: rule.private_reply_text || '',
+                              fb_post_id: rule.fb_post_id || '',
+                              post_title: rule.post_title || '',
+                              priority: rule.priority,
+                              facebook_page_id: rule.facebook_page_id || '',
+                              is_enabled: rule.is_enabled,
+                            })
+                          }}
+                          aria-label="Edit comment rule"
+                          className="mj-btn-secondary rounded-md p-1 cursor-pointer"
+                        >
+                          <Edit2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteCommentRuleMutation.mutate(rule.id)}
+                          aria-label="Delete comment rule"
+                          className="mj-btn-secondary rounded-md p-1 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCommentRuleMutation.mutate({
-                            id: rule.id,
-                            payload: { is_enabled: !rule.is_enabled },
-                          })
-                        }
-                        className="mj-btn-secondary rounded-md px-2 py-1 text-[11px] cursor-pointer"
-                      >
-                        {rule.is_enabled ? 'Disable' : 'Enable'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingCommentRuleId(rule.id)
-                          setCommentRuleForm({
-                            name: rule.name,
-                            keyword: rule.keyword,
-                            reply_text: rule.reply_text,
-                            priority: rule.priority,
-                            facebook_page_id: rule.facebook_page_id || '',
-                            is_enabled: rule.is_enabled,
-                          })
-                        }}
-                        aria-label="Edit comment rule"
-                        className="mj-btn-secondary rounded-md p-1 cursor-pointer"
-                      >
-                        <Edit2 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => deleteCommentRuleMutation.mutate(rule.id)}
-                        aria-label="Delete comment rule"
-                        className="mj-btn-secondary rounded-md p-1 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </section>

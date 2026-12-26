@@ -7,6 +7,13 @@ from app.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.ai_config import WorkspaceAICredential
+    from app.models.billing import (
+        BillingPayment,
+        Invoice,
+        SubscriptionEvent,
+        UsageRecord,
+        WorkspaceSubscription,
+    )
     from app.models.comment import Comment
     from app.models.facebook_page import FacebookPage
     from app.models.knowledge import KnowledgeItem
@@ -55,5 +62,20 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="workspace", uselist=False, cascade="all, delete-orphan"
     )
     ai_credentials: Mapped[List["WorkspaceAICredential"]] = relationship(
+        back_populates="workspace", cascade="all, delete-orphan"
+    )
+    workspace_subscriptions: Mapped[List["WorkspaceSubscription"]] = relationship(
+        back_populates="workspace", cascade="all, delete-orphan"
+    )
+    billing_payments: Mapped[List["BillingPayment"]] = relationship(
+        back_populates="workspace", cascade="all, delete-orphan"
+    )
+    usage_records: Mapped[List["UsageRecord"]] = relationship(
+        back_populates="workspace", cascade="all, delete-orphan"
+    )
+    subscription_events: Mapped[List["SubscriptionEvent"]] = relationship(
+        back_populates="workspace", cascade="all, delete-orphan"
+    )
+    invoices: Mapped[List["Invoice"]] = relationship(
         back_populates="workspace", cascade="all, delete-orphan"
     )

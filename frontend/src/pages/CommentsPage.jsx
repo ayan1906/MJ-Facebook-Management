@@ -22,6 +22,7 @@ import { TRANSITION_FAST, fadeUpItem, staggerContainer } from '../utils/motion'
 const PAGE_SIZE = 20
 
 function formatCommentReplyMode(mode) {
+  if (mode === 'private_reply') return 'Inbox Private Reply'
   return formatReplyModeLabel(mode)
 }
 
@@ -306,6 +307,12 @@ export default function CommentsPage() {
                     <StatusBadge status={comment.reply_status} />
                     {comment.matched_rule_name && (
                       <StatusBadge status="neutral" label={comment.matched_rule_name} />
+                    )}
+                    {comment.private_reply_status === 'sent' && (
+                      <StatusBadge status="connected" label="Inbox Sent" />
+                    )}
+                    {comment.private_reply_status === 'failed' && (
+                      <StatusBadge status="failed" label="Inbox Failed" />
                     )}
                     {comment.is_deleted && <StatusBadge status="failed" label="Deleted on FB" />}
                   </div>

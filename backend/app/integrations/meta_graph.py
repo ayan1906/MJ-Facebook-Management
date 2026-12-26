@@ -392,6 +392,41 @@ def fetch_post_context(fb_post_id: str, page_access_token: str) -> dict[str, Any
     return {"post_text": text or None}
 
 
+def fetch_page_posts(
+    fb_page_id: str,
+    page_access_token: str,
+    *,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Fetch recent published posts for a Facebook Page so users can target specific posts."""
+    url = f"{_graph_base_url()}/{fb_page_id}/published_posts"
+    params = {
+        "fields": "id,message,story,created_time,permalink_url",
+        "limit": max(1, min(int(limit), 50)),
+        "access_token": page_access_token,
+    }
+    data = _get_json_with_retry(
+        url,
+        params,
+        "Failed to fetch published posts from Facebook.",
+    )
+    posts: list[dict[str, Any]] = []
+    for item in data.get("data") or []:
+        post_id = str(item.get("id") or "").strip()
+        if not post_id:
+            continue
+        text = (item.get("message") or item.get("story") or "").strip()
+        posts.append(
+            {
+                "id": post_id,
+                "message": text,
+                "created_time": item.get("created_time"),
+                "permalink_url": item.get("permalink_url"),
+            }
+        )
+    return posts
+
+
 def fetch_comment_details(fb_comment_id: str, page_access_token: str) -> dict[str, Any]:
     """Retrieve comment text, author, created_time, and parent comment from Meta Graph API."""
     url = f"{_graph_base_url()}/{fb_comment_id}"
@@ -509,6 +544,47 @@ def reply_to_comment(
 
     data = _raise_for_meta_error(resp, "Failed to send comment reply to Facebook.")
     return {"id": str(data["id"])} if data.get("id") else {"id": None}
+
+
+def send_private_reply_for_comment(
+    fb_page_id: str,
+    page_access_token: str,
+    fb_comment_id: str,
+    message_text: str,
+) -> dict[str, Any]:
+    """Send a one-time Messenger private reply (inbox DM) to a Facebook comment author.
+
+    Uses official Graph API POST /{page-id}/messages with recipient.comment_id.
+    Does NOT blindly retry timeouts to avoid duplicate inbox DMs.
+    """
+    cleaned = (message_text or "").strip()
+    if not cleaned:
+        raise MetaGraphError("Private reply message cannot be empty.", category="invalid_request")
+    if not fb_comment_id or not fb_comment_id.strip():
+        raise MetaGraphError("Comment ID is missing.", category="invalid_request")
+
+    url = f"{_graph_base_url()}/{fb_page_id}/messages"
+    payload = {
+        "recipient": {"comment_id": fb_comment_id.strip()},
+        "message": {"text": cleaned},
+    }
+    try:
+        resp = _get_shared_http_client().post(
+            url,
+            params={"access_token": page_access_token},
+            json=payload,
+        )
+    except httpx.HTTPError as exc:
+        raise MetaGraphError(
+            "Temporary network error while sending private inbox reply to Meta.",
+            category="temporary_error",
+        ) from exc
+
+    data = _raise_for_meta_error(resp, "Failed to send private inbox reply via Meta.")
+    return {
+        "message_id": str(data["message_id"]) if data.get("message_id") else None,
+        "recipient_id": str(data["recipient_id"]) if data.get("recipient_id") else None,
+    }
 
 
 def send_messenger_message(

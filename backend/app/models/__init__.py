@@ -1,6 +1,15 @@
 from app.models.ai_config import WorkspaceAICredential
 from app.models.announcement import Announcement
 from app.models.audit_log import AdminAuditLog
+from app.models.billing import (
+    BillingPayment,
+    BillingPaymentMethod,
+    Invoice,
+    SubscriptionEvent,
+    SubscriptionPlan,
+    UsageRecord,
+    WorkspaceSubscription,
+)
 from app.models.comment import Comment
 from app.models.comment_reply_rule import CommentReplyRule
 from app.models.customer_contact import CustomerContact
@@ -41,4 +50,11 @@ __all__ = [
     "MetaWebhookEvent",
     "WorkspaceAICredential",
     "CustomerContact",
+    "SubscriptionPlan",
+    "WorkspaceSubscription",
+    "BillingPayment",
+    "BillingPaymentMethod",
+    "UsageRecord",
+    "SubscriptionEvent",
+    "Invoice",
 ]

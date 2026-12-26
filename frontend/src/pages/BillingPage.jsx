@@ -1,195 +1,807 @@
 import { useState } from 'react'
-import { Check, CreditCard, Download } from 'lucide-react'
-import DataTable from '../components/DataTable'
-import DemoDataBadge from '../components/DemoDataBadge'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { motion } from 'motion/react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  Clock,
+  CreditCard,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react'
+import EmptyState from '../components/EmptyState'
 import Modal from '../components/Modal'
 import PageHeader from '../components/PageHeader'
 import StatusBadge from '../components/StatusBadge'
-import { DEMO_INVOICES, DEMO_PLANS } from '../data/saasDemoData'
+import { TableSkeleton } from '../components/TableSkeleton'
+import { useAuth } from '../hooks/useAuth'
+import { STALE_TIME } from '../lib/queryClient'
+import { billingApi } from '../services/billingApi'
 
-function UsageMeter({ label, used, limit }) {
-  const pct = Math.min(100, Math.round((used / limit) * 100))
+function formatBdt(amount) {
+  const num = Number(amount ?? 0)
+  return `৳${num.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+}
+
+function formatDate(iso) {
+  if (!iso) return '—'
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return '—'
+  return dt.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  })
+}
+
+function formatLimit(val) {
+  if (val === -1) return 'Unlimited'
+  if (val === undefined || val === null) return '—'
+  return Number(val).toLocaleString()
+}
+
+function methodLabel(code) {
+  if (code === 'bkash') return 'bKash'
+  if (code === 'nagad') return 'Nagad'
+  if (code === 'ific_bank') return 'IFIC Bank Transfer'
+  return code || '—'
+}
+
+function UsageMeter({ label, period, used, limit, unlimited }) {
+  const pct = unlimited || !limit ? 0 : Math.min(100, Math.round((used / limit) * 100))
+  const remaining = unlimited ? null : Math.max(0, limit - used)
   return (
     <div className="space-y-1.5">
-      <div className="flex justify-between text-xs">
-        <span style={{ color: 'var(--text-secondary)' }}>{label}</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span style={{ color: 'var(--text-secondary)' }}>
+          {label}
+          {period && period !== 'resource' ? ` (${period})` : ''}
+        </span>
         <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-          {used.toLocaleString()} / {limit.toLocaleString()}
+          {Number(used || 0).toLocaleString()} / {unlimited ? 'Unlimited' : Number(limit).toLocaleString()}
+          {!unlimited && remaining !== null && (
+            <span className="ml-1.5 font-normal" style={{ color: 'var(--text-muted)' }}>
+              ({remaining.toLocaleString()} left)
+            </span>
+          )}
         </span>
       </div>
-      <div className="h-2 overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+      <div
+        className="h-2 overflow-hidden rounded-full"
+        style={{ backgroundColor: 'var(--bg-subtle)' }}
+      >
         <div
           className="h-full rounded-full transition-all"
-          style={{ width: `${pct}%`, backgroundColor: 'var(--bg-inverse)' }}
+          style={{
+            width: unlimited ? '100%' : `${pct}%`,
+            opacity: unlimited ? 0.25 : 1,
+            backgroundColor: 'var(--bg-inverse)',
+          }}
         />
       </div>
     </div>
   )
 }
 
+function statusBadgeType(status) {
+  if (status === 'active' || status === 'approved') return 'connected'
+  if (status === 'pending') return 'pending'
+  if (status === 'rejected' || status === 'expired' || status === 'cancelled') return 'failed'
+  return 'neutral'
+}
+
 export default function BillingPage() {
-  const [selectedPlan, setSelectedPlan] = useState(null)
+  const { user } = useAuth()
+  const queryClient = useQueryClient()
+
   const [notice, setNotice] = useState('')
+  const [errorMsg, setErrorMsg] = useState('')
+  const [confirmPlan, setConfirmPlan] = useState(null)
+
+  // Manual payment modal state
+  const [checkoutPlan, setCheckoutPlan] = useState(null)
+  const [selectedMethodCode, setSelectedMethodCode] = useState('')
+  const [transactionId, setTransactionId] = useState('')
+  const [senderRef, setSenderRef] = useState('')
+  const [paymentSubmittedRef, setPaymentSubmittedRef] = useState(null)
+
+  const plansQuery = useQuery({
+    queryKey: ['billing', 'plans'],
+    queryFn: ({ signal }) => billingApi.getPlans({ signal }),
+    staleTime: STALE_TIME.SETTINGS,
+  })
+
+  const subQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-subscription'],
+    queryFn: ({ signal }) => billingApi.getSubscription({ signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const usageQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-usage'],
+    queryFn: ({ signal }) => billingApi.getUsage({ signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const methodsQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-payment-methods'],
+    queryFn: ({ signal }) => billingApi.getPaymentMethods({ signal }),
+    staleTime: STALE_TIME.SETTINGS,
+  })
+
+  const paymentsQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-payments'],
+    queryFn: ({ signal }) => billingApi.listPayments({ page: 1, page_size: 20 }, { signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const historyQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-history'],
+    queryFn: ({ signal }) =>
+      billingApi.getSubscriptionHistory({ page: 1, page_size: 20 }, { signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  function invalidateAll() {
+    queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-subscription'] })
+    queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
+    queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-payments'] })
+    queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-history'] })
+  }
+
+  const selectPlanMutation = useMutation({
+    mutationFn: (planId) => billingApi.selectPlan(planId),
+    onSuccess: (res) => {
+      setErrorMsg('')
+      setConfirmPlan(null)
+      invalidateAll()
+      if (res?.payment_required && res?.requested_plan) {
+        setCheckoutPlan(res.requested_plan)
+        setPaymentSubmittedRef(null)
+        setTransactionId('')
+        setSenderRef('')
+        const enabledMethods = methodsQuery.data?.items || []
+        setSelectedMethodCode(enabledMethods[0]?.method_code || '')
+        return
+      }
+      setNotice(res?.message || 'Subscription updated.')
+    },
+    onError: (err) => {
+      setErrorMsg(err?.response?.data?.detail || 'Unable to select this plan right now.')
+    },
+  })
+
+  const submitPaymentMutation = useMutation({
+    mutationFn: (payload) => billingApi.submitPayment(payload),
+    onSuccess: (res) => {
+      setErrorMsg('')
+      setPaymentSubmittedRef(res?.payment || null)
+      setTransactionId('')
+      setSenderRef('')
+      setNotice(
+        res?.message ||
+          'Payment submitted and awaiting Main Admin verification. Your current plan stays active until approval.',
+      )
+      invalidateAll()
+    },
+    onError: (err) => {
+      setErrorMsg(err?.response?.data?.detail || 'Unable to submit payment. Check your details.')
+    },
+  })
+
+  const plans = plansQuery.data?.items || []
+  const subData = subQuery.data
+  const activePlan = subData?.plan || usageQuery.data?.plan || null
+  const usageMetrics = usageQuery.data?.metrics || []
+  const enabledMethods = methodsQuery.data?.items || []
+  const paymentHistory = paymentsQuery.data?.items || []
+  const subHistory = historyQuery.data?.items || []
+
+  const selectedMethod = enabledMethods.find((m) => m.method_code === selectedMethodCode) || null
+
+  const initialLoading =
+    (plansQuery.isLoading && !plansQuery.data) || (subQuery.isLoading && !subQuery.data)
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Subscription & Billing"
-        subtitle="Preview plan limits, usage meters, and billing history (no live payment integration)."
-        action={<DemoDataBadge label="DEMO BILLING" />}
+        subtitle="Manage your monthly BDT plan, real-time usage quotas, and manual payment verification."
+        action={
+          <button
+            type="button"
+            onClick={() => {
+              plansQuery.refetch()
+              subQuery.refetch()
+              usageQuery.refetch()
+              methodsQuery.refetch()
+              paymentsQuery.refetch()
+              historyQuery.refetch()
+            }}
+            className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        }
       />
 
-      {notice && (
+      {errorMsg && (
         <div
-          className="rounded-xl border px-4 py-3 text-xs font-medium"
-          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+          className="flex items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs font-medium"
+          style={{ backgroundColor: 'var(--bg-offwhite)', color: 'var(--text-on-offwhite)' }}
         >
-          {notice}
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMsg('')}
+            className="rounded border border-current px-2 py-0.5 text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
-      {/* Current Plan & Usage */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <section className="mj-surface rounded-xl p-5 space-y-3 lg:col-span-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-              Current Plan (Demo)
-            </span>
-            <StatusBadge status="connected" label="Active" />
+      {notice && (
+        <div
+          className="flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <Check className="h-4 w-4 shrink-0" />
+            <span>{notice}</span>
           </div>
-          <div>
-            <h2 className="text-2xl font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Growth Plan
-            </h2>
-            <p className="mt-0.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
-              $29 / month · Renews Jan 01, 2027 (demo)
-            </p>
-          </div>
-          <div className="mj-surface-subtle flex items-center gap-2.5 rounded-lg p-3 text-xs">
-            <CreditCard className="h-4 w-4 shrink-0" style={{ color: 'var(--text-secondary)' }} />
-            <span style={{ color: 'var(--text-primary)' }}>Payment method placeholder · •••• 4242</span>
-          </div>
-        </section>
-
-        <section className="mj-surface rounded-xl p-5 space-y-4 lg:col-span-7">
-          <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-            Usage Overview (Demo)
-          </h3>
-          <UsageMeter label="Connected Facebook Pages" used={1} limit={5} />
-          <UsageMeter label="Monthly Auto Replies" used={1840} limit={10000} />
-          <UsageMeter label="AI Generation Credits" used={620} limit={5000} />
-        </section>
-      </div>
-
-      {/* Plan Comparison */}
-      <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        {DEMO_PLANS.map((plan) => (
-          <div
-            key={plan.id}
-            className="mj-surface flex flex-col justify-between rounded-xl p-5 space-y-4"
-            style={plan.current ? { borderColor: 'var(--border-focus)' } : undefined}
+          <button
+            type="button"
+            onClick={() => setNotice('')}
+            className="text-[11px] underline cursor-pointer"
           >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {initialLoading ? (
+        <TableSkeleton rows={4} columns={3} />
+      ) : (
+        <>
+          {/* Current Subscription + Usage Dashboard */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            <section className="mj-surface flex flex-col justify-between rounded-xl p-5 space-y-4 lg:col-span-5">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                    Current Subscription
+                  </span>
+                  <StatusBadge
+                    status={statusBadgeType(subData?.status)}
+                    label={
+                      subData?.has_subscription
+                        ? subData.status
+                        : activePlan?.slug === 'free'
+                          ? 'Free tier'
+                          : 'No active plan'
+                    }
+                  />
+                </div>
+                <div>
+                  <h2 className="text-2xl font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    {activePlan?.name || 'Free'}
+                  </h2>
+                  <p className="mt-0.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    {formatBdt(activePlan?.monthly_price ?? 0)} / month · Billing cycle: Monthly (BDT)
+                  </p>
+                </div>
+                <div className="mj-surface-subtle grid grid-cols-3 gap-2 rounded-lg p-3 text-xs">
+                  <div>
+                    <p style={{ color: 'var(--text-muted)' }}>Start Date</p>
+                    <p className="mt-0.5 font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {formatDate(subData?.starts_at)}
+                    </p>
+                  </div>
+                  <div>
+                    <p style={{ color: 'var(--text-muted)' }}>Expiry Date</p>
+                    <p className="mt-0.5 font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {formatDate(subData?.expires_at)}
+                    </p>
+                  </div>
+                  <div>
+                    <p style={{ color: 'var(--text-muted)' }}>Remaining</p>
+                    <p className="mt-0.5 font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {subData?.remaining_days !== null && subData?.remaining_days !== undefined
+                        ? `${subData.remaining_days} day(s)`
+                        : '—'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <a
+                href="#available-plans"
+                className="mj-btn-primary inline-flex w-fit items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium"
+              >
+                <span>Upgrade / Change Plan</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </a>
+            </section>
+
+            <section className="mj-surface rounded-xl p-5 space-y-3.5 lg:col-span-7">
+              <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  {plan.name}
+                  Usage Dashboard
                 </h3>
-                {plan.current && <StatusBadge status="connected" label="Current" />}
-              </div>
-              <div className="flex items-baseline gap-1">
-                <span className="text-2xl font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  {plan.price}
-                </span>
-                <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {plan.period}
+                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {usageQuery.data?.timezone || 'Asia/Dhaka'} · {usageQuery.data?.usage_date || ''}
                 </span>
               </div>
+              {usageMetrics.length === 0 ? (
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  Usage metrics will appear once plans are active.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {usageMetrics.map((m) => (
+                    <UsageMeter
+                      key={m.metric}
+                      label={m.label}
+                      period={m.period}
+                      used={m.used}
+                      limit={m.limit}
+                      unlimited={m.unlimited}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Available Plans (DB-driven) */}
+          <section id="available-plans" className="space-y-3">
+            <div>
+              <h2 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Available Plans
+              </h2>
               <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                {plan.description}
+                All limits and prices come directly from the server. Paid plans require verified
+                manual payment before activation.
               </p>
-              <ul className="space-y-1.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
-                {plan.features.map((feat) => (
-                  <li key={feat} className="flex items-center gap-2">
-                    <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
-                    <span>{feat}</span>
-                  </li>
-                ))}
-              </ul>
+            </div>
+            {plans.length === 0 ? (
+              <EmptyState title="No plans available" description="Plans could not be loaded right now." />
+            ) : (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+                {plans.map((plan) => {
+                  const isCurrent =
+                    subData?.status === 'active' && subData?.plan?.id === plan.id
+                  const lim = plan.limits || {}
+                  const feat = plan.features || {}
+                  return (
+                    <motion.div
+                      key={plan.id}
+                      whileHover={{ y: -2 }}
+                      className="mj-surface flex flex-col justify-between rounded-xl p-5 space-y-4"
+                      style={isCurrent ? { borderColor: 'var(--border-focus)' } : undefined}
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {plan.name}
+                          </h3>
+                          {isCurrent && <StatusBadge status="connected" label="Current" />}
+                        </div>
+                        <div className="flex items-baseline gap-1">
+                          <span className="text-2xl font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {formatBdt(plan.monthly_price)}
+                          </span>
+                          <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                            /month
+                          </span>
+                        </div>
+                        {plan.description && (
+                          <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                            {plan.description}
+                          </p>
+                        )}
+                        <ul className="space-y-1.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                          <li className="flex items-center gap-2">
+                            <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                            <span>{formatLimit(lim.pages)} Connected Pages</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                            <span>{formatLimit(lim.comments_per_day)} Comments / day</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                            <span>{formatLimit(lim.messenger_per_day)} Messenger / day</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                            <span>{formatLimit(lim.team_members)} Team members</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                            <span>{formatLimit(lim.scheduled_posts_per_month)} Scheduled posts / mo</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                            <span>{formatLimit(lim.automation_rules)} Automation rules</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                            <span>{formatLimit(lim.reply_history_days)} days reply history</span>
+                          </li>
+                          {feat.ai_reply_byok && (
+                            <li className="flex items-center gap-2">
+                              <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                              <span>AI Reply (BYOK) &amp; Analytics</span>
+                            </li>
+                          )}
+                        </ul>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isCurrent || selectPlanMutation.isPending}
+                        onClick={() => setConfirmPlan(plan)}
+                        className={`w-full rounded-lg px-3 py-2 text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                          isCurrent ? 'mj-btn-secondary' : 'mj-btn-primary'
+                        }`}
+                      >
+                        {isCurrent
+                          ? 'Active Plan'
+                          : plan.is_free
+                            ? 'Select Free Plan'
+                            : `Choose ${plan.name}`}
+                      </button>
+                    </motion.div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Payment History */}
+          <section className="mj-surface rounded-xl p-5 space-y-3">
+            <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Payment History
+            </h3>
+            {paymentHistory.length === 0 ? (
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                No payment submissions yet.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                      <th className="py-2 pr-3 font-medium">Reference</th>
+                      <th className="py-2 pr-3 font-medium">Plan</th>
+                      <th className="py-2 pr-3 font-medium">Method</th>
+                      <th className="py-2 pr-3 font-medium">Amount</th>
+                      <th className="py-2 pr-3 font-medium">Transaction ID</th>
+                      <th className="py-2 pr-3 font-medium">Submitted</th>
+                      <th className="py-2 pr-3 font-medium">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paymentHistory.map((p) => (
+                      <tr
+                        key={p.id}
+                        className="border-b align-top"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <td className="py-2.5 pr-3 font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                          {String(p.reference).slice(0, 8)}
+                        </td>
+                        <td className="py-2.5 pr-3 font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {p.plan?.name || '—'}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-secondary)' }}>
+                          {methodLabel(p.payment_method)}
+                        </td>
+                        <td className="py-2.5 pr-3 font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {formatBdt(p.amount)}
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                          {p.transaction_id}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
+                          {formatDate(p.submitted_at)}
+                        </td>
+                        <td className="py-2.5 pr-3 space-y-1">
+                          <StatusBadge status={statusBadgeType(p.status)} label={p.status} />
+                          {p.status === 'rejected' && p.rejection_reason && (
+                            <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                              Reason: {p.rejection_reason}
+                            </p>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Subscription History */}
+          <section className="mj-surface rounded-xl p-5 space-y-3">
+            <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Subscription History
+            </h3>
+            {subHistory.length === 0 ? (
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                No subscription records yet.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                      <th className="py-2 pr-3 font-medium">Plan</th>
+                      <th className="py-2 pr-3 font-medium">Status</th>
+                      <th className="py-2 pr-3 font-medium">Cycle</th>
+                      <th className="py-2 pr-3 font-medium">Start</th>
+                      <th className="py-2 pr-3 font-medium">Expiry</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {subHistory.map((s) => (
+                      <tr key={s.id} className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <td className="py-2.5 pr-3 font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {s.plan?.name || '—'}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <StatusBadge status={statusBadgeType(s.status)} label={s.status} />
+                        </td>
+                        <td className="py-2.5 pr-3 capitalize" style={{ color: 'var(--text-secondary)' }}>
+                          {s.billing_cycle}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
+                          {formatDate(s.starts_at)}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
+                          {formatDate(s.expires_at)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {/* Confirm Plan Selection Modal */}
+      <Modal
+        open={Boolean(confirmPlan)}
+        title={confirmPlan ? `Confirm ${confirmPlan.name} Plan` : 'Confirm Plan'}
+        onClose={() => setConfirmPlan(null)}
+      >
+        {confirmPlan && (
+          <div className="space-y-4 text-xs">
+            <p style={{ color: 'var(--text-secondary)' }}>
+              {confirmPlan.is_free
+                ? 'Activate the Free monthly plan on your workspace. If you currently have an active paid plan, your paid limits remain intact until expiry.'
+                : `Selecting ${confirmPlan.name} (${formatBdt(confirmPlan.monthly_price)}/month) will NOT activate the plan automatically. You will continue to manual payment submission for Main Admin verification.`}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmPlan(null)}
+                className="mj-btn-secondary rounded-lg px-3 py-1.5 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={selectPlanMutation.isPending}
+                onClick={() => selectPlanMutation.mutate(confirmPlan.id)}
+                className="mj-btn-primary rounded-lg px-3.5 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+              >
+                {selectPlanMutation.isPending
+                  ? 'Processing...'
+                  : confirmPlan.is_free
+                    ? 'Confirm Free Plan'
+                    : 'Continue to Manual Payment'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Manual Payment Flow Modal */}
+      <Modal
+        open={Boolean(checkoutPlan)}
+        title={checkoutPlan ? `Manual Payment — ${checkoutPlan.name}` : 'Manual Payment'}
+        onClose={() => {
+          setCheckoutPlan(null)
+          setPaymentSubmittedRef(null)
+        }}
+      >
+        {checkoutPlan && paymentSubmittedRef ? (
+          <div className="space-y-4 text-xs">
+            <div className="mj-surface-subtle rounded-lg p-4 space-y-2">
+              <div className="flex items-center gap-2 font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <Clock className="h-4 w-4" />
+                <span>Payment Pending Verification</span>
+              </div>
+              <p style={{ color: 'var(--text-secondary)' }}>
+                Reference: <strong className="font-mono">{String(paymentSubmittedRef.reference).slice(0, 8)}</strong>
+                <br />
+                Plan: <strong>{checkoutPlan.name}</strong> · Amount:{' '}
+                <strong>{formatBdt(paymentSubmittedRef.amount)}</strong>
+                <br />
+                Transaction ID: <strong className="font-mono">{paymentSubmittedRef.transaction_id}</strong>
+              </p>
+              <p style={{ color: 'var(--text-muted)' }}>
+                Your subscription will activate only after Main Admin verifies this transaction.
+              </p>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setCheckoutPlan(null)
+                  setPaymentSubmittedRef(null)
+                }}
+                className="mj-btn-primary rounded-lg px-4 py-1.5 font-medium cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        ) : checkoutPlan ? (
+          <form
+            className="space-y-4 text-xs"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!selectedMethod) {
+                setErrorMsg('Please select an enabled payment method.')
+                return
+              }
+              submitPaymentMutation.mutate({
+                plan_id: checkoutPlan.id,
+                payment_method: selectedMethod.method_code,
+                transaction_id: transactionId.trim(),
+                sender_reference: senderRef.trim() || null,
+              })
+            }}
+          >
+            {/* Exact server plan amount */}
+            <div className="mj-surface-subtle flex items-center justify-between rounded-lg p-3">
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Selected Plan (Monthly)</p>
+                <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  {checkoutPlan.name}
+                </p>
+              </div>
+              <div className="text-right">
+                <p style={{ color: 'var(--text-muted)' }}>Exact Amount</p>
+                <p className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  {formatBdt(checkoutPlan.monthly_price)}
+                </p>
+              </div>
             </div>
 
-            <button
-              type="button"
-              disabled={plan.current}
-              onClick={() => setSelectedPlan(plan)}
-              className={`${plan.current ? 'mj-btn-secondary opacity-60 cursor-not-allowed' : 'mj-btn-primary cursor-pointer'} w-full rounded-lg px-3 py-2 text-xs font-medium`}
-            >
-              {plan.current ? 'Current Plan' : `Select ${plan.name}`}
-            </button>
-          </div>
-        ))}
-      </section>
+            {/* Step 1: Enabled payment methods only */}
+            {enabledMethods.length === 0 ? (
+              <div className="mj-surface-subtle rounded-lg p-3.5 space-y-1.5">
+                <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  No payment methods configured yet
+                </p>
+                <p style={{ color: 'var(--text-secondary)' }}>
+                  Manual payment accounts (bKash, Nagad, IFIC Bank) have not been configured and
+                  enabled by the Main Admin yet. Please check back later.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="space-y-1.5">
+                  <label className="block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    1. Select Payment Method
+                  </label>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {enabledMethods.map((m) => {
+                      const active = m.method_code === selectedMethodCode
+                      return (
+                        <button
+                          key={m.method_code}
+                          type="button"
+                          onClick={() => setSelectedMethodCode(m.method_code)}
+                          className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 font-medium cursor-pointer ${
+                            active ? 'mj-btn-primary' : 'mj-btn-secondary'
+                          }`}
+                        >
+                          <CreditCard className="h-3.5 w-3.5" />
+                          <span>{m.display_name}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
 
-      {/* Billing History */}
-      <div className="space-y-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-          Billing History (Demo)
-        </h3>
-        <DataTable
-          rows={DEMO_INVOICES}
-          columns={[
-            { key: 'id', label: 'Invoice', className: 'font-medium' },
-            { key: 'date', label: 'Date' },
-            { key: 'plan', label: 'Plan' },
-            { key: 'amount', label: 'Amount' },
-            { key: 'status', label: 'Status', render: (r) => <StatusBadge status="connected" label={r.status} /> },
-            {
-              key: 'download',
-              label: '',
-              render: (r) => (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNotice(`Demo invoice preview only — PDF generation for ${r.id} is not connected yet.`)
-                    setTimeout(() => setNotice(''), 3000)
-                  }}
-                  className="mj-btn-secondary inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] cursor-pointer"
-                >
-                  <Download className="h-3 w-3" />
-                  Invoice
-                </button>
-              ),
-            },
-          ]}
-        />
-      </div>
+                {/* Step 2: Account details & instructions */}
+                {selectedMethod && (
+                  <div className="mj-surface-subtle space-y-1.5 rounded-lg p-3">
+                    <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      2. Send {formatBdt(checkoutPlan.monthly_price)} to {selectedMethod.display_name}
+                    </p>
+                    <p className="font-mono text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      {selectedMethod.account_identifier}
+                    </p>
+                    <p style={{ color: 'var(--text-secondary)' }}>{selectedMethod.instructions}</p>
+                  </div>
+                )}
 
-      <Modal
-        open={Boolean(selectedPlan)}
-        onClose={() => setSelectedPlan(null)}
-        title={`Switch to ${selectedPlan?.name || ''}? (Demo)`}
-        footer={
-          <>
-            <button type="button" onClick={() => setSelectedPlan(null)} className="mj-btn-secondary rounded-lg px-3 py-1.5 text-xs cursor-pointer">
-              Close
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setNotice(`Demo UI preview: no payment was charged to switch to ${selectedPlan.name}.`)
-                setSelectedPlan(null)
-              }}
-              className="mj-btn-primary rounded-lg px-3 py-1.5 text-xs cursor-pointer"
-            >
-              Acknowledge Demo
-            </button>
-          </>
-        }
-      >
-        <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-          Real payment processing is intentionally disabled in this UI phase. Selecting{' '}
-          <strong>{selectedPlan?.name}</strong> ({selectedPlan?.price}{selectedPlan?.period}) shows a
-          preview confirmation only.
-        </p>
+                {/* Step 3 & 4: TrxID & Sender reference */}
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                      3. Transaction ID (required)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={4}
+                      maxLength={128}
+                      value={transactionId}
+                      onChange={(e) => setTransactionId(e.target.value)}
+                      placeholder="Enter exact TrxID from payment confirmation"
+                      className="mj-input w-full rounded-lg px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                      4. Sender Reference / Mobile (optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={128}
+                      value={senderRef}
+                      onChange={(e) => setSenderRef(e.target.value)}
+                      placeholder="Sender number or bank account name"
+                      className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <p className="flex items-start gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Never enter PINs, OTPs, or passwords. Direct payment screenshot upload is not
+                      enabled yet — Main Admin verifies using your Transaction ID.
+                    </span>
+                  </p>
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCheckoutPlan(null)}
+                    className="mj-btn-secondary rounded-lg px-3 py-1.5 font-medium cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submitPaymentMutation.isPending || !transactionId.trim()}
+                    className="mj-btn-primary rounded-lg px-4 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {submitPaymentMutation.isPending ? 'Submitting...' : 'Submit Payment for Review'}
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        ) : null}
       </Modal>
     </div>
   )

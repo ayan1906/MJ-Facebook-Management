@@ -22,6 +22,7 @@ from app.integrations.meta_graph import (
     exchange_code_for_token,
     exchange_for_long_lived_user_token,
     fetch_accessible_pages,
+    fetch_page_posts,
     fetch_user_permissions,
 )
 from app.models.facebook_page import FacebookPage
@@ -48,6 +49,7 @@ from app.services.token_health_service import (
     compute_missing_permissions,
     inspect_and_sync_page,
 )
+from app.services.usage_service import SubscriptionLimitExceededError, enforce_usage_limit
 
 router = APIRouter(prefix="/pages", tags=["pages"])
 
@@ -444,6 +446,15 @@ def connect_selected_pages(
             existing.automation_enabled = ready
             connected_results.append(_serialize_page(existing))
         else:
+            # Enforce plan connected-pages limit only when adding a NEW connected page
+            try:
+                enforce_usage_limit(db, current_user.workspace_id, "pages", increment=1)
+            except SubscriptionLimitExceededError as exc:
+                raise HTTPException(
+                    status_code=exc.http_status,
+                    detail=exc.to_payload(),
+                ) from exc
+
             new_page = FacebookPage(
                 workspace_id=current_user.workspace_id,
                 connected_by_user_id=current_user.id,
@@ -657,3 +668,42 @@ def disconnect_customer_page(
     db.commit()
 
     return _serialize_page(page).model_dump()
+
+
+@router.get("/{page_id}/posts")
+def list_page_posts(
+    page_id: uuid.UUID,
+    limit: int = Query(default=25, ge=1, le=50),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List recent published posts for a connected Page to target post-specific rules."""
+    page = db.scalar(select(FacebookPage).where(FacebookPage.id == page_id))
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facebook Page not found.")
+    if page.workspace_id != current_user.workspace_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this Facebook Page.",
+        )
+    if not page.is_connected or not page.encrypted_page_access_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Facebook Page is not actively connected.",
+        )
+
+    try:
+        token = decrypt_token(page.encrypted_page_access_token)
+        posts = fetch_page_posts(page.fb_page_id, token, limit=limit)
+    except TokenEncryptionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stored Page authorization could not be decrypted. Please reconnect Facebook.",
+        ) from exc
+    except MetaGraphError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    return {"items": posts}

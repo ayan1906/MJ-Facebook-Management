@@ -40,7 +40,10 @@ const ADMIN_SIDEBAR_KEY = 'mj-admin-sidebar-collapsed'
 const ADMIN_NAV_GROUPS = [
   {
     label: 'OVERVIEW',
-    items: [{ to: '/admin', label: 'Admin Dashboard', icon: LayoutDashboard, end: true }],
+    items: [
+      { to: '/admin', label: 'Admin Dashboard', icon: LayoutDashboard, end: true },
+      { to: '/admin/business-overview', label: 'Business Overview', icon: BarChart3 },
+    ],
   },
   {
     label: 'USER MANAGEMENT',

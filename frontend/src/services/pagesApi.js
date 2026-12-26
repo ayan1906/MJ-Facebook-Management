@@ -34,6 +34,9 @@ export const pagesApi = {
   subscribeWebhook: (pageId) =>
     apiClient.post(`/api/v1/pages/${pageId}/webhook/subscribe`).then((r) => r.data),
 
+  listPosts: (pageId, params = {}, options = {}) =>
+    apiClient.get(`/api/v1/pages/${pageId}/posts`, { params, ...options }).then((r) => r.data),
+
   disconnectPage: (pageId) =>
     apiClient.delete(`/api/v1/pages/${pageId}`).then((r) => r.data),
 }

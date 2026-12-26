@@ -64,4 +64,36 @@ export const adminApi = {
     apiClient.get('/api/v1/admin/settings', options).then((r) => r.data),
   updateGlobalSettings: (payload) =>
     apiClient.patch('/api/v1/admin/settings', payload).then((r) => r.data),
+
+  // Billing Step 4 & Main Admin Business Overview
+  getBusinessOverview: (options = {}) =>
+    apiClient.get('/api/v1/admin/billing/business-overview', options).then((r) => r.data),
+  listBillingPlans: (options = {}) =>
+    apiClient.get('/api/v1/admin/billing/plans', options).then((r) => r.data),
+  listBillingCustomers: (params, options = {}) =>
+    apiClient.get('/api/v1/admin/billing/customers', { params, ...options }).then((r) => r.data),
+  listBillingSubscriptions: (params, options = {}) =>
+    apiClient.get('/api/v1/admin/billing/subscriptions', { params, ...options }).then((r) => r.data),
+  getWorkspaceBillingHistory: (workspaceId, options = {}) =>
+    apiClient
+      .get(`/api/v1/admin/billing/subscriptions/${workspaceId}/history`, options)
+      .then((r) => r.data),
+  manageBillingSubscription: (payload) =>
+    apiClient.post('/api/v1/admin/billing/subscriptions/manage', payload).then((r) => r.data),
+  listAdminPayments: (params, options = {}) =>
+    apiClient.get('/api/v1/admin/billing/payments', { params, ...options }).then((r) => r.data),
+  getAdminPaymentDetail: (paymentId, options = {}) =>
+    apiClient.get(`/api/v1/admin/billing/payments/${paymentId}`, options).then((r) => r.data),
+  approveAdminPayment: (paymentId, admin_note) =>
+    apiClient
+      .post(`/api/v1/admin/billing/payments/${paymentId}/approve`, { admin_note })
+      .then((r) => r.data),
+  rejectAdminPayment: (paymentId, payload) =>
+    apiClient.post(`/api/v1/admin/billing/payments/${paymentId}/reject`, payload).then((r) => r.data),
+  listAdminPaymentMethods: (options = {}) =>
+    apiClient.get('/api/v1/admin/billing/payment-methods', options).then((r) => r.data),
+  updateAdminPaymentMethod: (methodCode, payload) =>
+    apiClient
+      .patch(`/api/v1/admin/billing/payment-methods/${methodCode}`, payload)
+      .then((r) => r.data),
 }

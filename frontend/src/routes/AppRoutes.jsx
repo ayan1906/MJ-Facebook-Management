@@ -33,6 +33,7 @@ import AdminAnalyticsPage from '../pages/admin/AdminAnalyticsPage'
 import AdminAnnouncementsPage from '../pages/admin/AdminAnnouncementsPage'
 import AdminAutomationsPage from '../pages/admin/AdminAutomationsPage'
 import AdminBillingPage from '../pages/admin/AdminBillingPage'
+import AdminBusinessOverviewPage from '../pages/admin/AdminBusinessOverviewPage'
 import AdminDashboardPage from '../pages/admin/AdminDashboardPage'
 import AdminPagesPage from '../pages/admin/AdminPagesPage'
 import AdminSettingsPage from '../pages/admin/AdminSettingsPage'
@@ -100,6 +101,7 @@ export default function AppRoutes() {
         <Route element={<SuperAdminRoute />}>
           <Route path="/admin" element={<AdminLayout />}>
             <Route index element={<AdminDashboardPage />} />
+            <Route path="business-overview" element={<AdminBusinessOverviewPage />} />
             <Route path="users" element={<AdminUsersPage key="users-all" initialStatus="all" title="All Users" />} />
             <Route path="users/active" element={<AdminUsersPage key="users-active" initialStatus="active" title="Active Users" />} />
             <Route path="users/suspended" element={<AdminUsersPage key="users-suspended" initialStatus="suspended" title="Suspended Users" />} />

@@ -4,6 +4,7 @@ from app.api.v1 import (
     ai,
     announcements,
     auth,
+    billing,
     comments,
     customers,
     dashboard,
@@ -21,6 +22,7 @@ from app.api.v1.admin.router import admin_router
 api_v1_router = APIRouter()
 api_v1_router.include_router(health.router)
 api_v1_router.include_router(auth.router)
+api_v1_router.include_router(billing.router)
 api_v1_router.include_router(dashboard.router)
 api_v1_router.include_router(announcements.router)
 api_v1_router.include_router(workspaces.router)

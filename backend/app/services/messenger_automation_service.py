@@ -34,6 +34,11 @@ from app.services.ai_reply_service import (
     resolve_reply_mode,
 )
 from app.services.contact_capture_service import upsert_customer_contact_from_event
+from app.services.usage_service import (
+    SubscriptionLimitExceededError,
+    enforce_usage_limit,
+    increment_usage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -713,6 +718,27 @@ def _send_outgoing_message(
         db.commit()
         return outgoing
 
+    # Enforce workspace daily Messenger reply quota BEFORE calling Meta (failed/over-limit sends never consume quota)
+    try:
+        enforce_usage_limit(db, conversation.workspace_id, "messenger", increment=1)
+    except SubscriptionLimitExceededError as exc:
+        outgoing.delivery_status = "failed"
+        outgoing.error_message = f"[subscription_limit_exceeded] {exc.message}"
+        _record_messenger_reply_log(
+            db,
+            conversation=conversation,
+            outgoing_msg=outgoing,
+            original_text=original_text,
+            status="skipped",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            rule_used=rule_name,
+            error_message=outgoing.error_message,
+        )
+        db.commit()
+        return outgoing
+
     db.commit()
 
     try:
@@ -779,6 +805,8 @@ def _send_outgoing_message(
         rule_used=rule_name,
         meta_reply_id=outgoing.meta_message_id,
     )
+    # Count quota strictly after Meta confirms success (same transaction)
+    increment_usage(db, conversation.workspace_id, "messenger", amount=1, commit=False)
     try:
         db.commit()
     except SQLAlchemyError:

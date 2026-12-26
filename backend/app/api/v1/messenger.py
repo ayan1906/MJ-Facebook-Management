@@ -23,6 +23,7 @@ from app.services.messenger_automation_service import (
     send_manual_messenger_reply,
     sync_messenger_for_page,
 )
+from app.services.usage_service import SubscriptionLimitExceededError, enforce_usage_limit
 
 router = APIRouter(prefix="/messenger", tags=["messenger"])
 
@@ -457,6 +458,13 @@ def create_messenger_rule(
 ) -> dict[str, Any]:
     """Create a Messenger keyword/postback reply rule scoped to the workspace."""
     _verify_page_ownership(db, current_user.workspace_id, payload.facebook_page_id)
+    try:
+        enforce_usage_limit(db, current_user.workspace_id, "automation_rules", increment=1)
+    except SubscriptionLimitExceededError as exc:
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail=exc.to_payload(),
+        ) from exc
     rule = MessengerReplyRule(
         workspace_id=current_user.workspace_id,
         facebook_page_id=payload.facebook_page_id,
