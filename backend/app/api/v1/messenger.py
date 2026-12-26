@@ -342,12 +342,22 @@ def retry_messenger_message(
     conv = db.scalar(
         select(MessengerConversation).where(MessengerConversation.id == msg.conversation_id)
     )
-    page = db.scalar(select(FacebookPage).where(FacebookPage.id == conv.facebook_page_id)) if conv else None
-    if conv is None or page is None:
+    if conv is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Associated Facebook Page or conversation is missing.",
+            detail="Associated conversation is missing.",
         )
+    if conv.workspace_id != current_user.workspace_id or msg.conversation_id != conv.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+
+    page = db.scalar(select(FacebookPage).where(FacebookPage.id == conv.facebook_page_id))
+    if page is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Associated Facebook Page is missing.",
+        )
+    if page.workspace_id != current_user.workspace_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
     try:
         updated = retry_failed_messenger_message(db, page, conv, msg)

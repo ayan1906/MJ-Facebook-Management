@@ -6,7 +6,7 @@ from typing import Any
 import uuid
 
 from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -26,6 +26,12 @@ from app.models.messenger_reply_rule import MessengerReplyRule
 from app.models.reply_log import ReplyLog
 from app.models.reply_setting import ReplySetting
 from app.models.webhook_event import MetaWebhookEvent
+from app.services.ai_reply_service import (
+    DEFAULT_MESSENGER_MAX_OUTPUT_TOKENS,
+    build_messenger_context,
+    generate_ai_reply_for_channel,
+    resolve_reply_mode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -458,6 +464,9 @@ def _record_messenger_reply_log(
     outgoing_msg: MessengerMessage,
     original_text: str,
     status: str,
+    reply_mode: str | None = None,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
     rule_used: str | None = None,
     meta_reply_id: str | None = None,
     error_message: str | None = None,
@@ -468,15 +477,68 @@ def _record_messenger_reply_log(
             facebook_page_id=conversation.facebook_page_id,
             messenger_message_id=outgoing_msg.id,
             platform="messenger",
+            reply_mode=reply_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             customer_name=conversation.customer_name,
             original_text=original_text or "(attachment)",
-            generated_reply=outgoing_msg.body,
+            generated_reply=outgoing_msg.body or None,
             rule_used=rule_used,
             meta_reply_id=meta_reply_id,
             status=status,
             error_message=error_message,
         )
     )
+
+
+def _record_messenger_ai_failure(
+    db: Session,
+    page: FacebookPage,
+    conversation: MessengerConversation,
+    *,
+    original_text: str,
+    error_category: str,
+    error_message: str,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
+    update_conversation_status: bool = True,
+) -> MessengerMessage:
+    """Persist a failed AI Messenger attempt safely without calling Meta or falling back."""
+    now = datetime.now(timezone.utc)
+    formatted_error = f"[{error_category}] {error_message}"
+    failed_msg = MessengerMessage(
+        workspace_id=conversation.workspace_id,
+        facebook_page_id=page.id,
+        conversation_id=conversation.id,
+        sender_type="bot",
+        message_type="text",
+        body="",
+        reply_mode="ai_reply",
+        ai_provider=ai_provider,
+        ai_model=ai_model,
+        matched_rule_name="AI Reply",
+        delivery_status="failed",
+        error_message=formatted_error,
+        event_timestamp=now,
+    )
+    db.add(failed_msg)
+    db.flush()
+    if update_conversation_status:
+        conversation.status = "failed"
+    _record_messenger_reply_log(
+        db,
+        conversation=conversation,
+        outgoing_msg=failed_msg,
+        original_text=original_text,
+        status="failed",
+        reply_mode="ai_reply",
+        ai_provider=ai_provider,
+        ai_model=ai_model,
+        rule_used="AI Reply",
+        error_message=formatted_error,
+    )
+    db.commit()
+    return failed_msg
 
 
 def _send_outgoing_message(
@@ -487,6 +549,9 @@ def _send_outgoing_message(
     *,
     original_text: str,
     mode: str,
+    log_reply_mode: str | None = None,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
     rule_id: uuid.UUID | None = None,
     rule_name: str | None = None,
     existing_msg: MessengerMessage | None = None,
@@ -494,16 +559,61 @@ def _send_outgoing_message(
     """Enforce 24h window, decrypt token server-side, call Meta Send API, persist state & ReplyLog."""
     now = datetime.now(timezone.utc)
     cleaned_reply = (reply_text or "").strip()
+    resolved_log_mode = log_reply_mode or (
+        "ai_reply" if mode == "ai_reply" else ("manual" if mode == "manual" else "auto_reply")
+    )
+
+    if existing_msg is not None and existing_msg.meta_message_id:
+        logger.info(
+            "messenger_reply_skipped_already_sent conv=%s workspace=%s mid=%s",
+            conversation.id,
+            conversation.workspace_id,
+            existing_msg.meta_message_id,
+        )
+        return existing_msg
+
+    if conversation.workspace_id != page.workspace_id:
+        logger.warning(
+            "messenger_workspace_mismatch conv=%s conv_ws=%s page_ws=%s",
+            conversation.id,
+            conversation.workspace_id,
+            page.workspace_id,
+        )
+        failed = existing_msg or MessengerMessage(
+            workspace_id=conversation.workspace_id,
+            facebook_page_id=conversation.facebook_page_id,
+            conversation_id=conversation.id,
+            sender_type="bot" if mode in {"auto", "ai_reply"} else "agent",
+            message_type="text",
+            body="",
+            reply_mode=mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            matched_rule_name=rule_name,
+            delivery_status="failed",
+            event_timestamp=now,
+        )
+        failed.delivery_status = "failed"
+        failed.error_message = (
+            "[workspace_mismatch] Conversation workspace does not match Facebook Page workspace."
+        )
+        if existing_msg is None:
+            db.add(failed)
+            db.flush()
+        db.commit()
+        return failed
 
     if existing_msg is None:
         outgoing = MessengerMessage(
             workspace_id=conversation.workspace_id,
             facebook_page_id=page.id,
             conversation_id=conversation.id,
-            sender_type="bot" if mode == "auto" else "agent",
+            sender_type="bot" if mode in {"auto", "ai_reply"} else "agent",
             message_type="text",
             body=cleaned_reply,
             reply_mode=mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             matched_rule_id=rule_id,
             matched_rule_name=rule_name,
             delivery_status="pending",
@@ -515,6 +625,10 @@ def _send_outgoing_message(
         outgoing = existing_msg
         outgoing.body = cleaned_reply
         outgoing.reply_mode = mode
+        if ai_provider is not None:
+            outgoing.ai_provider = ai_provider
+        if ai_model is not None:
+            outgoing.ai_model = ai_model
         outgoing.matched_rule_id = rule_id
         outgoing.matched_rule_name = rule_name
         outgoing.delivery_status = "pending"
@@ -530,6 +644,9 @@ def _send_outgoing_message(
             outgoing_msg=outgoing,
             original_text=original_text,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=outgoing.error_message,
         )
@@ -547,6 +664,9 @@ def _send_outgoing_message(
             outgoing_msg=outgoing,
             original_text=original_text,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=outgoing.error_message,
         )
@@ -562,6 +682,9 @@ def _send_outgoing_message(
             outgoing_msg=outgoing,
             original_text=original_text,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=outgoing.error_message,
         )
@@ -579,6 +702,9 @@ def _send_outgoing_message(
             outgoing_msg=outgoing,
             original_text=original_text,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=outgoing.error_message,
         )
@@ -589,34 +715,6 @@ def _send_outgoing_message(
 
     try:
         res = send_messenger_message(page.fb_page_id, token, conversation.psid, cleaned_reply)
-        sent_at = datetime.now(timezone.utc)
-        outgoing.delivery_status = "sent"
-        outgoing.meta_message_id = res.get("message_id")
-        outgoing.error_message = None
-        outgoing.event_timestamp = sent_at
-        conversation.status = "replied"
-        conversation.last_message_at = sent_at
-        conversation.last_message_preview = _safe_preview(cleaned_reply)
-        _record_messenger_reply_log(
-            db,
-            conversation=conversation,
-            outgoing_msg=outgoing,
-            original_text=original_text,
-            status="replied",
-            rule_used=rule_name,
-            meta_reply_id=outgoing.meta_message_id,
-        )
-        db.commit()
-        logger.info(
-            "messenger_reply_sent page=%s workspace=%s conv=%s mode=%s rule=%s mid=%s",
-            page.fb_page_id,
-            conversation.workspace_id,
-            conversation.id,
-            mode,
-            rule_name,
-            outgoing.meta_message_id,
-        )
-        return outgoing
     except MetaGraphError as exc:
         outgoing.delivery_status = "failed"
         outgoing.error_message = str(exc)
@@ -639,20 +737,72 @@ def _send_outgoing_message(
             outgoing_msg=outgoing,
             original_text=original_text,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=outgoing.error_message,
         )
         db.commit()
         logger.warning(
-            "messenger_reply_failed page=%s workspace=%s conv=%s category=%s code=%s subcode=%s",
+            "messenger_reply_failed page=%s workspace=%s conv=%s mode=%s category=%s code=%s subcode=%s",
             page.fb_page_id,
             conversation.workspace_id,
             conversation.id,
+            resolved_log_mode,
             exc.category,
             exc.code,
             exc.subcode,
         )
         return outgoing
+
+    # Meta accepted the message. Fail closed if the local DB commit fails so we never resend blindly.
+    sent_at = datetime.now(timezone.utc)
+    outgoing.delivery_status = "sent"
+    outgoing.meta_message_id = res.get("message_id")
+    outgoing.error_message = None
+    outgoing.event_timestamp = sent_at
+    conversation.status = "replied"
+    conversation.last_message_at = sent_at
+    conversation.last_message_preview = _safe_preview(cleaned_reply)
+    _record_messenger_reply_log(
+        db,
+        conversation=conversation,
+        outgoing_msg=outgoing,
+        original_text=original_text,
+        status="replied",
+        reply_mode=resolved_log_mode,
+        ai_provider=ai_provider,
+        ai_model=ai_model,
+        rule_used=rule_name,
+        meta_reply_id=outgoing.meta_message_id,
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.error(
+            "messenger_reply_ambiguous_commit_failed page=%s workspace=%s conv=%s mode=%s mid=%s",
+            page.fb_page_id,
+            conversation.workspace_id,
+            conversation.id,
+            resolved_log_mode,
+            res.get("message_id"),
+        )
+        # Re-read committed state (remains 'pending') and fail closed without retrying
+        db.refresh(outgoing)
+        return outgoing
+
+    logger.info(
+        "messenger_reply_sent page=%s workspace=%s conv=%s mode=%s rule=%s mid=%s",
+        page.fb_page_id,
+        conversation.workspace_id,
+        conversation.id,
+        resolved_log_mode,
+        rule_name,
+        outgoing.meta_message_id,
+    )
+    return outgoing
 
 
 def process_messenger_event(
@@ -767,7 +917,18 @@ def process_messenger_event(
     reply_setting = db.scalar(
         select(ReplySetting).where(ReplySetting.workspace_id == page.workspace_id)
     )
-    if reply_setting is None or not reply_setting.messenger_auto_reply:
+    effective_mode = resolve_reply_mode(
+        conv.reply_mode_override,
+        reply_setting.messenger_reply_mode if reply_setting is not None else None,
+    )
+    if effective_mode == "manual":
+        return incoming
+
+    if reply_setting is None:
+        return incoming
+
+    # Legacy global messenger_auto_reply toggle applies ONLY to auto_reply mode, NOT ai_reply mode.
+    if effective_mode == "auto_reply" and not reply_setting.messenger_auto_reply:
         return incoming
 
     if not page.messenger_automation_enabled or not conv.ai_auto_reply_enabled:
@@ -775,6 +936,64 @@ def process_messenger_event(
 
     is_ready, _blockers = check_page_messenger_readiness(page)
     if not is_ready:
+        return incoming
+
+    if effective_mode == "ai_reply":
+        # Strict 24-hour standard messaging window check before calling AI or Meta
+        if not is_within_messaging_window(conv, now):
+            _record_messenger_ai_failure(
+                db,
+                page,
+                conv,
+                original_text=incoming.body,
+                error_category="outside_window",
+                error_message="Outside Meta's 24-hour standard messaging window. Wait for the customer to message again.",
+                ai_provider=reply_setting.active_ai_provider,
+                update_conversation_status=False,
+            )
+            return incoming
+
+        context_messages = build_messenger_context(
+            db,
+            conv.id,
+            workspace_id=page.workspace_id,
+            exclude_message_id=incoming.id,
+        )
+        ai_res = generate_ai_reply_for_channel(
+            db,
+            workspace_id=page.workspace_id,
+            channel="messenger",
+            user_message=incoming.body,
+            reply_setting=reply_setting,
+            context_messages=context_messages,
+            max_output_tokens=DEFAULT_MESSENGER_MAX_OUTPUT_TOKENS,
+        )
+        if not ai_res.ok or not ai_res.text:
+            _record_messenger_ai_failure(
+                db,
+                page,
+                conv,
+                original_text=incoming.body,
+                error_category=ai_res.error_category or "provider_error",
+                error_message=ai_res.error_message or "AI reply generation failed.",
+                ai_provider=ai_res.provider,
+                ai_model=ai_res.model,
+            )
+            return incoming
+
+        _send_outgoing_message(
+            db,
+            page,
+            conv,
+            ai_res.text,
+            original_text=incoming.body,
+            mode="ai_reply",
+            log_reply_mode="ai_reply",
+            ai_provider=ai_res.provider,
+            ai_model=ai_res.model,
+            rule_id=None,
+            rule_name="AI Reply",
+        )
         return incoming
 
     matched_rule = match_messenger_rule(db, page.workspace_id, page.id, text, postback_payload)
@@ -793,6 +1012,7 @@ def process_messenger_event(
             matched_rule.reply_text,
             original_text=incoming.body,
             mode="auto",
+            log_reply_mode="auto_reply",
             rule_id=matched_rule.id,
             rule_name=matched_rule.name,
         )
@@ -807,6 +1027,7 @@ def process_messenger_event(
             default_reply,
             original_text=incoming.body,
             mode="auto",
+            log_reply_mode="auto_reply",
             rule_id=None,
             rule_name="Default Reply",
         )
@@ -836,6 +1057,7 @@ def send_manual_messenger_reply(
         message_text,
         original_text=last_customer_msg or "",
         mode="manual",
+        log_reply_mode="manual",
         rule_id=None,
         rule_name="Manual Reply",
     )
@@ -847,11 +1069,23 @@ def retry_failed_messenger_message(
     conversation: MessengerConversation,
     msg: MessengerMessage,
 ) -> MessengerMessage:
-    """Retry sending a previously failed outgoing Messenger message."""
+    """Retry sending a safely retryable failed outgoing Messenger message without duplicates."""
     if msg.sender_type == "customer":
         raise ValueError("Cannot retry an incoming customer message.")
     if msg.delivery_status == "sent":
         return msg
+    if msg.meta_message_id:
+        raise ValueError(
+            "This message already has a recorded Meta message ID and cannot be retried."
+        )
+    if msg.delivery_status in {"pending", "processing"}:
+        raise ValueError(
+            "This message is currently pending/processing or has an ambiguous send state. Reconcile before retrying."
+        )
+    if msg.reply_mode == "ai_reply" and not (msg.body or "").strip():
+        raise ValueError(
+            "AI reply generation failed previously. Send a manual reply or configure AI settings."
+        )
     last_customer_msg = db.scalar(
         select(MessengerMessage.body)
         .where(
@@ -861,13 +1095,17 @@ def retry_failed_messenger_message(
         .order_by(MessengerMessage.event_timestamp.desc(), MessengerMessage.created_at.desc())
         .limit(1)
     )
+    retry_mode = msg.reply_mode if msg.reply_mode in {"auto", "manual", "ai_reply"} else "manual"
     return _send_outgoing_message(
         db,
         page,
         conversation,
         msg.body,
         original_text=last_customer_msg or "",
-        mode=msg.reply_mode if msg.reply_mode in {"auto", "manual"} else "manual",
+        mode=retry_mode,
+        log_reply_mode="ai_reply" if retry_mode == "ai_reply" else ("manual" if retry_mode == "manual" else "auto_reply"),
+        ai_provider=msg.ai_provider,
+        ai_model=msg.ai_model,
         rule_id=msg.matched_rule_id,
         rule_name=msg.matched_rule_name,
         existing_msg=msg,

@@ -7,7 +7,7 @@ from typing import Any
 import uuid
 
 from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -27,6 +27,12 @@ from app.models.facebook_page import FacebookPage
 from app.models.reply_log import ReplyLog
 from app.models.reply_setting import ReplySetting
 from app.models.webhook_event import MetaWebhookEvent
+from app.services.ai_reply_service import (
+    DEFAULT_COMMENT_MAX_OUTPUT_TOKENS,
+    build_comment_context,
+    generate_ai_reply_for_channel,
+    resolve_reply_mode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +236,9 @@ def _record_reply_log(
     *,
     comment: Comment,
     status: str,
+    reply_mode: str | None = None,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
     rule_used: str | None = None,
     meta_reply_id: str | None = None,
     error_message: str | None = None,
@@ -240,6 +249,9 @@ def _record_reply_log(
             facebook_page_id=comment.facebook_page_id,
             comment_id=comment.id,
             platform="comment",
+            reply_mode=reply_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             customer_name=comment.customer_name,
             original_text=comment.comment_text,
             generated_reply=comment.reply_text,
@@ -258,11 +270,40 @@ def _send_reply_for_comment(
     reply_text: str,
     *,
     mode: str,
+    log_reply_mode: str | None = None,
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
     rule_id: uuid.UUID | None = None,
     rule_name: str | None = None,
 ) -> Comment:
     """Decrypt Page token inside backend, send Graph API reply, persist state & ReplyLog."""
     now = datetime.now(timezone.utc)
+    resolved_log_mode = log_reply_mode or (
+        "ai_reply" if mode == "ai_reply" else ("manual" if mode == "manual" else "auto_reply")
+    )
+
+    if comment.meta_reply_id:
+        logger.info(
+            "comment_reply_skipped_already_sent comment_id=%s workspace=%s meta_reply_id=%s",
+            comment.fb_comment_id,
+            comment.workspace_id,
+            comment.meta_reply_id,
+        )
+        return comment
+
+    if comment.workspace_id != page.workspace_id:
+        comment.reply_status = "failed"
+        comment.error_message = "[workspace_mismatch] Comment workspace does not match Facebook Page workspace."
+        comment.processed_at = now
+        logger.warning(
+            "comment_workspace_mismatch comment_id=%s comment_ws=%s page_ws=%s",
+            comment.fb_comment_id,
+            comment.workspace_id,
+            page.workspace_id,
+        )
+        db.commit()
+        return comment
+
     if not page.encrypted_page_access_token:
         comment.reply_status = "failed"
         comment.error_message = "Page authorization is missing. Please reconnect Facebook."
@@ -271,6 +312,9 @@ def _send_reply_for_comment(
             db,
             comment=comment,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=comment.error_message,
         )
@@ -287,6 +331,9 @@ def _send_reply_for_comment(
             db,
             comment=comment,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=comment.error_message,
         )
@@ -296,6 +343,10 @@ def _send_reply_for_comment(
     # Transition to processing before external call to reduce duplicate risk
     comment.reply_status = "processing"
     comment.reply_mode = mode
+    if ai_provider is not None:
+        comment.ai_provider = ai_provider
+    if ai_model is not None:
+        comment.ai_model = ai_model
     comment.matched_rule_id = rule_id
     comment.matched_rule_name = rule_name
     comment.reply_text = reply_text.strip()
@@ -303,26 +354,6 @@ def _send_reply_for_comment(
 
     try:
         res = reply_to_comment(comment.fb_comment_id, token, comment.reply_text)
-        comment.reply_status = "replied"
-        comment.meta_reply_id = res.get("id")
-        comment.error_message = None
-        comment.processed_at = datetime.now(timezone.utc)
-        _record_reply_log(
-            db,
-            comment=comment,
-            status="replied",
-            rule_used=rule_name,
-            meta_reply_id=comment.meta_reply_id,
-        )
-        db.commit()
-        logger.info(
-            "comment_reply_sent comment_id=%s workspace=%s rule=%s meta_reply_id=%s",
-            comment.fb_comment_id,
-            comment.workspace_id,
-            rule_name,
-            comment.meta_reply_id,
-        )
-        return comment
     except MetaGraphError as exc:
         comment.reply_status = "failed"
         comment.error_message = str(exc)
@@ -342,19 +373,63 @@ def _send_reply_for_comment(
             db,
             comment=comment,
             status="failed",
+            reply_mode=resolved_log_mode,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
             rule_used=rule_name,
             error_message=comment.error_message,
         )
         db.commit()
         logger.warning(
-            "comment_reply_failed comment_id=%s workspace=%s category=%s code=%s subcode=%s",
+            "comment_reply_failed comment_id=%s workspace=%s mode=%s category=%s code=%s subcode=%s",
             comment.fb_comment_id,
             comment.workspace_id,
+            resolved_log_mode,
             exc.category,
             exc.code,
             exc.subcode,
         )
         return comment
+
+    # Meta accepted the reply. Fail closed if the local DB commit fails so we never resend blindly.
+    comment.reply_status = "replied"
+    comment.meta_reply_id = res.get("id")
+    comment.error_message = None
+    comment.processed_at = datetime.now(timezone.utc)
+    _record_reply_log(
+        db,
+        comment=comment,
+        status="replied",
+        reply_mode=resolved_log_mode,
+        ai_provider=ai_provider,
+        ai_model=ai_model,
+        rule_used=rule_name,
+        meta_reply_id=comment.meta_reply_id,
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.error(
+            "comment_reply_ambiguous_commit_failed comment_id=%s workspace=%s mode=%s meta_reply_id=%s",
+            comment.fb_comment_id,
+            comment.workspace_id,
+            resolved_log_mode,
+            res.get("id"),
+        )
+        # Re-read committed state (remains 'processing') and fail closed without retrying
+        db.refresh(comment)
+        return comment
+
+    logger.info(
+        "comment_reply_sent comment_id=%s workspace=%s mode=%s rule=%s meta_reply_id=%s",
+        comment.fb_comment_id,
+        comment.workspace_id,
+        resolved_log_mode,
+        rule_name,
+        comment.meta_reply_id,
+    )
+    return comment
 
 
 def process_comment_event(
@@ -496,7 +571,20 @@ def process_comment_event(
     reply_setting = db.scalar(
         select(ReplySetting).where(ReplySetting.workspace_id == page.workspace_id)
     )
-    if reply_setting is not None and not reply_setting.comment_auto_reply:
+    effective_mode = resolve_reply_mode(
+        comment.reply_mode_override,
+        reply_setting.comment_reply_mode if reply_setting is not None else None,
+    )
+    if effective_mode == "manual":
+        comment.reply_status = "skipped"
+        comment.reply_mode = "manual"
+        comment.error_message = "Reply mode is set to manual; awaiting manual reply."
+        comment.processed_at = now
+        db.commit()
+        return comment
+
+    # Legacy global comment_auto_reply toggle applies ONLY to auto_reply mode, NOT ai_reply mode.
+    if effective_mode == "auto_reply" and reply_setting is not None and not reply_setting.comment_auto_reply:
         comment.reply_status = "skipped"
         comment.error_message = "Global comment auto-reply is disabled."
         comment.processed_at = now
@@ -518,6 +606,56 @@ def process_comment_event(
         db.commit()
         return comment
 
+    if effective_mode == "ai_reply":
+        # Transition to processing before AI generation to reduce duplicate risk
+        comment.reply_status = "processing"
+        comment.reply_mode = "ai_reply"
+        db.commit()
+
+        ai_res = generate_ai_reply_for_channel(
+            db,
+            workspace_id=page.workspace_id,
+            channel="comment",
+            user_message=message,
+            reply_setting=reply_setting,
+            context_messages=build_comment_context(comment),
+            max_output_tokens=DEFAULT_COMMENT_MAX_OUTPUT_TOKENS,
+        )
+        comment.ai_provider = ai_res.provider
+        comment.ai_model = ai_res.model
+        if not ai_res.ok or not ai_res.text:
+            category = ai_res.error_category or "provider_error"
+            safe_err = ai_res.error_message or "AI reply generation failed."
+            comment.reply_status = "failed"
+            comment.reply_mode = "ai_reply"
+            comment.error_message = f"[{category}] {safe_err}"
+            comment.processed_at = datetime.now(timezone.utc)
+            _record_reply_log(
+                db,
+                comment=comment,
+                status="failed",
+                reply_mode="ai_reply",
+                ai_provider=ai_res.provider,
+                ai_model=ai_res.model,
+                rule_used="AI Reply",
+                error_message=comment.error_message,
+            )
+            db.commit()
+            return comment
+
+        return _send_reply_for_comment(
+            db,
+            page,
+            comment,
+            ai_res.text,
+            mode="ai_reply",
+            log_reply_mode="ai_reply",
+            ai_provider=ai_res.provider,
+            ai_model=ai_res.model,
+            rule_id=None,
+            rule_name="AI Reply",
+        )
+
     matched_rule = match_reply_rule(db, page.workspace_id, page.id, message)
     logger.info(
         "comment_rule_eval page=%s workspace=%s comment_id=%s matched_rule=%s msg_len=%d",
@@ -534,6 +672,7 @@ def process_comment_event(
             comment,
             matched_rule.reply_text,
             mode="auto",
+            log_reply_mode="auto_reply",
             rule_id=matched_rule.id,
             rule_name=matched_rule.name,
         )
@@ -546,6 +685,7 @@ def process_comment_event(
             comment,
             default_reply,
             mode="auto",
+            log_reply_mode="auto_reply",
             rule_id=None,
             rule_name="Default Reply",
         )
@@ -572,22 +712,35 @@ def send_manual_comment_reply(
         comment,
         message,
         mode="manual",
+        log_reply_mode="manual",
         rule_id=None,
         rule_name="Manual Reply",
     )
 
 
 def retry_failed_comment(db: Session, page: FacebookPage, comment: Comment) -> Comment:
-    """Retry sending a reply for a previously failed comment using saved reply or rules."""
+    """Retry sending a reply for a safely retryable failed comment without duplicate Meta sends."""
     if comment.is_deleted:
         raise ValueError("Cannot retry a deleted comment.")
     if comment.reply_status == "replied":
         return comment
+    if comment.meta_reply_id:
+        raise ValueError(
+            "This comment already has a recorded Meta reply ID and cannot be retried."
+        )
+    if comment.reply_status == "processing":
+        raise ValueError(
+            "This comment reply is currently processing or has an ambiguous send state. Reconcile before retrying."
+        )
 
     text = (comment.reply_text or "").strip()
     rule_id = comment.matched_rule_id
     rule_name = comment.matched_rule_name
     if not text:
+        if comment.reply_mode == "ai_reply":
+            raise ValueError(
+                "AI reply generation failed previously. Send a manual reply or configure AI settings."
+            )
         matched = match_reply_rule(db, page.workspace_id, page.id, comment.comment_text)
         if matched is not None:
             text = matched.reply_text
@@ -603,12 +756,16 @@ def retry_failed_comment(db: Session, page: FacebookPage, comment: Comment) -> C
     if not text:
         raise ValueError("No reply text available. Configure a rule or default reply first.")
 
+    retry_mode = comment.reply_mode or "auto"
     return _send_reply_for_comment(
         db,
         page,
         comment,
         text,
-        mode=comment.reply_mode or "auto",
+        mode=retry_mode,
+        log_reply_mode="ai_reply" if retry_mode == "ai_reply" else ("manual" if retry_mode == "manual" else "auto_reply"),
+        ai_provider=comment.ai_provider,
+        ai_model=comment.ai_model,
         rule_id=rule_id,
         rule_name=rule_name,
     )
