@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.encryption import TokenEncryptionError, decrypt_token
 from app.models.ai_config import WorkspaceAICredential
 from app.models.comment import Comment
+from app.models.knowledge import KnowledgeItem
 from app.models.messenger import MessengerMessage
 from app.models.reply_setting import ReplySetting
 from app.services.ai_providers import (
@@ -46,23 +47,44 @@ def _normalize_instruction_text(text: str | None) -> str:
     return _MULTI_BLANK_RE.sub("\n\n", "\n".join(lines)).strip()
 
 
+def _get_workspace_ai_profile(db: Session, workspace_id: uuid.UUID) -> str:
+    """Return workspace-scoped shared user/business profile context (0 tokens when empty)."""
+    row = db.scalar(
+        select(KnowledgeItem.content).where(
+            KnowledgeItem.workspace_id == workspace_id,
+            KnowledgeItem.category == "ai_profile",
+        )
+    )
+    return _normalize_instruction_text(row) if row else ""
+
+
 def build_default_system_prompt(
     *,
     channel: str,
     page_name: str,
     page_category: str | None = None,
     custom_instruction: str | None = None,
+    profile_context: str | None = None,
 ) -> str:
     """Build a compact, deterministic, multi-page system prompt cached by instruction hash.
 
-    Rebuilds ONLY when Page identity or custom_instruction changes — keeping a byte-identical
-    prefix so provider prompt caching / Gemini cachedContents minimize repeated token billing.
+    Rebuilds ONLY when Page identity, profile_context, or custom_instruction changes —
+    keeping a byte-identical prefix so provider prompt caching / Gemini cachedContents
+    minimize repeated token billing.
     """
     clean_name = " ".join((page_name or "").split()).strip()[:120]
     clean_cat = " ".join((page_category or "").split()).strip()[:80]
     clean_custom = _normalize_instruction_text(custom_instruction)
-    custom_hash = hashlib.sha256(clean_custom.encode("utf-8")).hexdigest()[:16]
-    cache_key = (channel, clean_name, clean_cat, custom_hash, str(len(clean_custom)))
+    clean_profile = _normalize_instruction_text(profile_context)
+    combined_hash_src = f"{clean_custom}\n---\n{clean_profile}"
+    custom_hash = hashlib.sha256(combined_hash_src.encode("utf-8")).hexdigest()[:16]
+    cache_key = (
+        channel,
+        clean_name,
+        clean_cat,
+        custom_hash,
+        f"{len(clean_custom)}:{len(clean_profile)}",
+    )
     cached = _prompt_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -81,7 +103,16 @@ def build_default_system_prompt(
             "No robotic/AI phrases. Never invent unstated prices or facts."
         )
 
-    prompt = f"{base}\n{clean_custom}"[:4000] if clean_custom else base
+    parts = [base]
+    if clean_profile:
+        parts.append(
+            "Profile/Business info (use only when relevant to answer the user's question):\n"
+            f"{clean_profile}"
+        )
+    if clean_custom:
+        parts.append(clean_custom)
+
+    prompt = "\n".join(parts)[:8000]
     if len(_prompt_cache) > 256:
         _prompt_cache.clear()
     _prompt_cache[cache_key] = prompt
@@ -322,16 +353,22 @@ def generate_ai_reply_for_channel(
         if channel_key == "comment"
         else setting.messenger_ai_instruction
     )
-    instruction = (
-        build_default_system_prompt(
+    profile_context = _get_workspace_ai_profile(db, workspace_id)
+    if page_name and page_name.strip():
+        instruction = build_default_system_prompt(
             channel=channel_key,
             page_name=page_name,
             page_category=page_category,
             custom_instruction=custom_instruction,
+            profile_context=profile_context,
         )
-        if page_name and page_name.strip()
-        else custom_instruction
-    )
+    elif profile_context:
+        instruction = (
+            "Profile/Business info (use only when relevant):\n"
+            f"{profile_context}\n\n{(custom_instruction or '').strip()}"
+        ).strip()[:8000]
+    else:
+        instruction = custom_instruction
     token_limit = (
         max_output_tokens
         if max_output_tokens is not None

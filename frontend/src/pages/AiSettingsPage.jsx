@@ -25,6 +25,7 @@ import { aiApi } from '../services/aiApi'
 import { toastVariants } from '../utils/motion'
 
 const MAX_INSTRUCTION_CHARS = 4000
+const MAX_PROFILE_CONTEXT_CHARS = 6000
 const MAX_MODEL_CHARS = 160
 
 const REPLY_MODE_OPTIONS = [
@@ -175,6 +176,8 @@ export default function AiSettingsPage() {
   const [modelNotice, setModelNotice] = useState(null)
 
   // Independent channel instruction drafts (null = follow server value)
+  const [profileDraft, setProfileDraft] = useState(null)
+  const [profileNotice, setProfileNotice] = useState(null)
   const [commentDraft, setCommentDraft] = useState(null)
   const [messengerDraft, setMessengerDraft] = useState(null)
   const [commentNotice, setCommentNotice] = useState(null)
@@ -333,6 +336,25 @@ export default function AiSettingsPage() {
     },
   })
 
+  const saveProfileContextMutation = useMutation({
+    mutationFn: (contextText) =>
+      aiApi.updateAISettings({ ai_profile_context: contextText }),
+    onSuccess: () => {
+      setProfileDraft(null)
+      queryClient.invalidateQueries({ queryKey: settingsQueryKey })
+      setProfileNotice({
+        type: 'success',
+        text: 'Business & User Profile context saved. AI will use it when relevant questions arrive.',
+      })
+    },
+    onError: (err) => {
+      setProfileNotice({
+        type: 'error',
+        text: extractErrorMessage(err, 'Failed to save profile context.'),
+      })
+    },
+  })
+
   const saveCommentInstructionMutation = useMutation({
     mutationFn: (instruction) =>
       aiApi.updateAISettings({ comment_ai_instruction: instruction }),
@@ -414,6 +436,8 @@ export default function AiSettingsPage() {
   const modelItems = modelsQuery.data?.items || []
   const isCurrentActive = Boolean(current && activeProviderKey === current.provider)
   const effectiveSelectedModel = modelDraft ?? (current?.selected_model || '')
+  const profileContext = profileDraft ?? (settings.ai_profile_context || '')
+  const profileChanged = profileDraft !== null && profileDraft !== (settings.ai_profile_context || '')
   const commentInstruction = commentDraft ?? (settings.comment_ai_instruction || '')
   const messengerInstruction = messengerDraft ?? (settings.messenger_ai_instruction || '')
   const commentChanged = commentDraft !== null && commentDraft !== (settings.comment_ai_instruction || '')
@@ -518,6 +542,20 @@ export default function AiSettingsPage() {
     }
     setModelNotice(null)
     saveModelMutation.mutate(candidate)
+  }
+
+  function handleSaveProfileContext(e) {
+    e.preventDefault()
+    if (saveProfileContextMutation.isPending) return
+    if (profileContext.length > MAX_PROFILE_CONTEXT_CHARS) {
+      setProfileNotice({
+        type: 'error',
+        text: `Profile context must be ${MAX_PROFILE_CONTEXT_CHARS} characters or fewer.`,
+      })
+      return
+    }
+    setProfileNotice(null)
+    saveProfileContextMutation.mutate(profileContext)
   }
 
   function handleSaveCommentInstruction(e) {
@@ -1203,6 +1241,64 @@ export default function AiSettingsPage() {
               </div>
             </div>
           </section>
+
+          {/* Shared Business / User Profile System Instruction */}
+          <form
+            onSubmit={handleSaveProfileContext}
+            className="mj-surface space-y-3 rounded-xl p-5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                  <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Business &amp; User Profile Details (System Instruction)
+                  </h3>
+                </div>
+                <p className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Add details about yourself, your brand, products, prices, delivery charge,
+                  location, or opening hours. Both Comment AI and Messenger AI will answer from
+                  here when a relevant question arrives.
+                </p>
+              </div>
+              <StatusBadge status="connected" label="Shared" />
+            </div>
+
+            <textarea
+              id="ai-profile-context"
+              rows={7}
+              maxLength={MAX_PROFILE_CONTEXT_CHARS}
+              disabled={saveProfileContextMutation.isPending}
+              value={profileContext}
+              onChange={(e) => {
+                setProfileDraft(e.target.value)
+                setProfileNotice(null)
+              }}
+              placeholder={
+                'Example:\n- Name / Brand: ...\n- Location / Delivery area: ...\n- Delivery charge: Dhaka 60 BDT, outside Dhaka 120 BDT\n- Opening hours: ...\n- Products / Services / Pricing: ...\n- Contact / Order process: ...'
+              }
+              className="mj-input w-full rounded-lg px-3 py-2 text-xs leading-relaxed disabled:opacity-60"
+            />
+
+            <div
+              className="flex items-center justify-between gap-2 text-[11px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <span>
+                {profileContext.length} / {MAX_PROFILE_CONTEXT_CHARS}
+              </span>
+              <motion.button
+                type="submit"
+                whileTap={{ scale: 0.97 }}
+                disabled={saveProfileContextMutation.isPending || !profileChanged}
+                className="mj-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                {saveProfileContextMutation.isPending ? 'Saving...' : 'Save Profile Details'}
+              </motion.button>
+            </div>
+
+            <InlineNotice notice={profileNotice} onDismiss={() => setProfileNotice(null)} />
+          </form>
 
           {/* Separate Channel-Specific AI Instructions */}
           <section className="grid grid-cols-1 gap-4 md:grid-cols-2">

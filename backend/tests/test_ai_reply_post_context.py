@@ -441,3 +441,87 @@ def test_gemini_instruction_cached_once_and_updated_only_on_change():
     assert r2.usage.get("cached_tokens") == 40
     assert r3.usage.get("cached_tokens") == 40
     gemini_mod._gemini_instruction_cache.clear()
+
+
+def test_shared_ai_profile_context_api_injection_and_isolation(post_ctx_db, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.core.security import get_current_user
+    from app.database.session import get_db
+    from app.main import app as fastapi_app
+    from app.models.user import User
+
+    adapter = _CaptureAdapter("Delivery charge inside Dhaka is 60 BDT.")
+    monkeypatch.setattr(ai_reply_service, "get_provider_adapter", lambda _: adapter)
+    monkeypatch.setattr(
+        comment_automation_service,
+        "reply_to_comment",
+        lambda cid, tok, txt: {"id": f"r_{cid}"},
+    )
+
+    with post_ctx_db() as db:
+        ws_a, page_a = _seed(db, comment_mode="ai_reply")
+        ws_b = Workspace(name="Other WS", slug=f"other-{uuid.uuid4().hex[:6]}")
+        db.add(ws_b)
+        db.flush()
+        db.add(ReplySetting(workspace_id=ws_b.id, active_ai_provider="gemini", comment_reply_mode="ai_reply"))
+        db.add(
+            WorkspaceAICredential(
+                workspace_id=ws_b.id,
+                provider="gemini",
+                encrypted_api_key=encrypt_token("AIzaOtherWsKey1234"),
+                key_last4="1234",
+                selected_model="gemini-2.0-flash",
+            )
+        )
+        user_a = User(supabase_user_id=uuid.uuid4(), workspace_id=ws_a.id, email="a_prof@ex.com", role="customer")
+        db.add(user_a)
+        db.commit()
+
+        # Save profile context via API independently
+        fastapi_app.dependency_overrides[get_db] = lambda: db
+        fastapi_app.dependency_overrides[get_current_user] = lambda: user_a
+        try:
+            client = TestClient(fastapi_app)
+            r_put = client.put(
+                "/api/v1/ai/settings",
+                json={"ai_profile_context": "Owner: Ayan. Dhaka delivery: 60 BDT. Outside Dhaka: 120 BDT."},
+            )
+            assert r_put.status_code == 200
+            data = r_put.json()
+            assert data["ai_profile_context"] == "Owner: Ayan. Dhaka delivery: 60 BDT. Outside Dhaka: 120 BDT."
+            assert data["comment_ai_instruction"] == "Sound like a real friendly admin."
+
+            r_get = client.get("/api/v1/ai/settings")
+            assert r_get.status_code == 200
+            assert "Dhaka delivery: 60 BDT" in r_get.json()["ai_profile_context"]
+        finally:
+            fastapi_app.dependency_overrides.clear()
+
+        # Comment AI on ws_a receives the profile context
+        comment_automation_service.process_comment_event(
+            db,
+            {
+                "fb_page_id": page_a.fb_page_id,
+                "fb_comment_id": "c_prof_1",
+                "fb_post_id": "p_1",
+                "post_text": "Winter collection",
+                "verb": "add",
+                "sender_id": "u_prof",
+                "sender_name": "Hasan",
+                "message": "delivery charge koto?",
+            },
+            enrich_from_meta=False,
+        )
+        assert "Dhaka delivery: 60 BDT" in adapter.calls[-1]["system_instruction"]
+        assert "Sound like a real friendly admin." in adapter.calls[-1]["system_instruction"]
+
+        # Workspace B MUST NOT receive Workspace A's profile context
+        res_b = ai_reply_service.generate_ai_reply_for_channel(
+            db,
+            workspace_id=ws_b.id,
+            channel="comment",
+            user_message="delivery charge koto?",
+            page_name="Other Page",
+        )
+        assert res_b.ok is True
+        assert "Dhaka delivery: 60 BDT" not in adapter.calls[-1]["system_instruction"]

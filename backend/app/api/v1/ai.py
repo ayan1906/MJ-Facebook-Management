@@ -13,6 +13,7 @@ from app.core.encryption import TokenEncryptionError, encrypt_token
 from app.core.security import get_current_user
 from app.database.session import get_db
 from app.models.ai_config import WorkspaceAICredential
+from app.models.knowledge import KnowledgeItem
 from app.models.reply_setting import ReplySetting
 from app.models.user import User
 from app.services.ai_providers import (
@@ -29,6 +30,9 @@ router = APIRouter(prefix="/ai", tags=["ai"])
 
 ALLOWED_REPLY_MODES = ("ai_reply", "auto_reply", "manual")
 MAX_INSTRUCTION_CHARS = 4000
+MAX_PROFILE_CONTEXT_CHARS = 6000
+AI_PROFILE_CATEGORY = "ai_profile"
+AI_PROFILE_TITLE = "Business & User Profile"
 PROVIDER_DISPLAY_NAMES = {
     "gemini": "Google Gemini",
     "openai": "OpenAI",
@@ -70,6 +74,7 @@ class AISettingsUpdate(BaseModel):
     messenger_reply_mode: Optional[str] = Field(default=None, max_length=24)
     comment_ai_instruction: Optional[str] = Field(default=None, max_length=MAX_INSTRUCTION_CHARS)
     messenger_ai_instruction: Optional[str] = Field(default=None, max_length=MAX_INSTRUCTION_CHARS)
+    ai_profile_context: Optional[str] = Field(default=None, max_length=MAX_PROFILE_CONTEXT_CHARS)
 
 
 def _normalize_provider(provider: str) -> str:
@@ -191,6 +196,45 @@ def _map_provider_error_to_http(exc: AIProviderError) -> HTTPException:
     )
 
 
+def _get_ai_profile_context(db: Session, workspace_id: uuid.UUID) -> str:
+    row = db.scalar(
+        select(KnowledgeItem).where(
+            KnowledgeItem.workspace_id == workspace_id,
+            KnowledgeItem.category == AI_PROFILE_CATEGORY,
+        )
+    )
+    return (row.content or "").strip() if row is not None else ""
+
+
+def _upsert_ai_profile_context(
+    db: Session,
+    workspace_id: uuid.UUID,
+    content: str | None,
+) -> None:
+    cleaned = (content or "").strip()
+    row = db.scalar(
+        select(KnowledgeItem).where(
+            KnowledgeItem.workspace_id == workspace_id,
+            KnowledgeItem.category == AI_PROFILE_CATEGORY,
+        )
+    )
+    if not cleaned:
+        if row is not None:
+            db.delete(row)
+        return
+    if row is None:
+        db.add(
+            KnowledgeItem(
+                workspace_id=workspace_id,
+                category=AI_PROFILE_CATEGORY,
+                title=AI_PROFILE_TITLE,
+                content=cleaned,
+            )
+        )
+    else:
+        row.content = cleaned
+
+
 def _build_settings_response(
     db: Session,
     workspace_id: uuid.UUID,
@@ -208,6 +252,7 @@ def _build_settings_response(
         "messenger_reply_mode": setting.messenger_reply_mode or "auto_reply",
         "comment_ai_instruction": setting.comment_ai_instruction or "",
         "messenger_ai_instruction": setting.messenger_ai_instruction or "",
+        "ai_profile_context": _get_ai_profile_context(db, workspace_id),
         "providers": providers,
     }
 
@@ -505,6 +550,9 @@ def update_ai_reply_settings(
 
     if "messenger_ai_instruction" in fields:
         setting.messenger_ai_instruction = (payload.messenger_ai_instruction or "").strip() or None
+
+    if "ai_profile_context" in fields:
+        _upsert_ai_profile_context(db, current_user.workspace_id, payload.ai_profile_context)
 
     try:
         db.commit()
