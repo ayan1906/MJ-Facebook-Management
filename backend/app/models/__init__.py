@@ -1,3 +1,4 @@
+from app.models.ai_config import WorkspaceAICredential
 from app.models.announcement import Announcement
 from app.models.audit_log import AdminAuditLog
 from app.models.comment import Comment
@@ -37,4 +38,5 @@ __all__ = [
     "UsageEvent",
     "MetaOAuthSession",
     "MetaWebhookEvent",
+    "WorkspaceAICredential",
 ]

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { motion } from 'motion/react'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
+import DemoDataBadge from '../components/DemoDataBadge'
 import PageHeader from '../components/PageHeader'
 import { demoKnowledge } from '../data/demoData'
 import { EASE_SMOOTH, fadeUpItem, staggerContainer } from '../utils/motion'
@@ -95,6 +96,7 @@ export default function AiKnowledgePage() {
       <PageHeader
         title="AI Knowledge Base"
         subtitle="Manage business details, products, and FAQs used to guide future AI replies."
+        action={<DemoDataBadge label="LOCAL DEMO" />}
       />
 
       {/* Tabs */}

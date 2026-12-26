@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { Check } from 'lucide-react'
+import DemoDataBadge from '../components/DemoDataBadge'
 import PageHeader from '../components/PageHeader'
 import ThemeToggle from '../components/ThemeToggle'
 import { useAuth } from '../hooks/useAuth'
@@ -17,6 +18,9 @@ export default function SettingsPage() {
   const [ownerName, setOwnerName] = useState(
     appUser?.full_name || user?.user_metadata?.full_name || user?.email || demoUser.name,
   )
+  const [language, setLanguage] = useState('English')
+  const [timezone, setTimezone] = useState('Asia/Dhaka (UTC+6)')
+  const [businessName, setBusinessName] = useState('')
   const [notifyOnFailure, setNotifyOnFailure] = useState(true)
   const [saved, setSaved] = useState(false)
 
@@ -30,7 +34,8 @@ export default function SettingsPage() {
     <div>
       <PageHeader
         title="General Settings"
-        subtitle="Manage your workspace details, appearance, and plan information."
+        subtitle="Manage your workspace details, appearance, preferences, and security."
+        action={<DemoDataBadge label="LOCAL PREVIEW" note="Theme toggle persists; other preferences save locally in this UI phase." />}
       />
 
       <div className="max-w-2xl space-y-4">
@@ -79,6 +84,45 @@ export default function SettingsPage() {
               onChange={(e) => setOwnerName(e.target.value)}
               className="mj-input w-full rounded-lg px-3 py-1.5 text-sm"
             />
+          </div>
+
+          <div>
+            <label
+              className="mb-1 block text-xs font-medium"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              Business Name
+            </label>
+            <input
+              type="text"
+              value={businessName}
+              onChange={(e) => setBusinessName(e.target.value)}
+              placeholder="e.g. Urban Threads Studio"
+              className="mj-input w-full rounded-lg px-3 py-1.5 text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Language
+              </label>
+              <select value={language} onChange={(e) => setLanguage(e.target.value)} className="mj-input w-full rounded-lg px-3 py-1.5 text-sm">
+                <option value="English">English</option>
+                <option value="Bangla">Bangla</option>
+                <option value="Banglish">Banglish</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Timezone
+              </label>
+              <select value={timezone} onChange={(e) => setTimezone(e.target.value)} className="mj-input w-full rounded-lg px-3 py-1.5 text-sm">
+                <option value="Asia/Dhaka (UTC+6)">Asia/Dhaka (UTC+6)</option>
+                <option value="UTC">UTC</option>
+                <option value="America/New_York">America/New_York</option>
+              </select>
+            </div>
           </div>
 
           <label

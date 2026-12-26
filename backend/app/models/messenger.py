@@ -35,6 +35,7 @@ class MessengerConversation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     psid: Mapped[Optional[str]] = mapped_column(String(128), index=True, nullable=True)
     customer_name: Mapped[str] = mapped_column(String(150), nullable=False)
     ai_auto_reply_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    reply_mode_override: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="waiting", index=True, nullable=False)
     unread_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     last_message_preview: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
@@ -88,6 +89,8 @@ class MessengerMessage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     reply_mode: Mapped[str] = mapped_column(
         String(16), default="incoming", server_default="incoming", nullable=False
     )
+    ai_provider: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    ai_model: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     matched_rule_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         ForeignKey("messenger_reply_rules.id", ondelete="SET NULL"),
         nullable=True,

@@ -8,14 +8,26 @@ import {
 import AdminLayout from '../layouts/AdminLayout'
 import AppLayout from '../layouts/AppLayout'
 import AiKnowledgePage from '../pages/AiKnowledgePage'
+import AiSettingsPage from '../pages/AiSettingsPage'
+import AnalyticsReportsPage from '../pages/AnalyticsReportsPage'
+import AudienceCustomersPage from '../pages/AudienceCustomersPage'
+import AutomationRulesPage from '../pages/AutomationRulesPage'
+import BillingPage from '../pages/BillingPage'
 import CommentsPage from '../pages/CommentsPage'
+import ContentCalendarPage from '../pages/ContentCalendarPage'
+import CreatePostPage from '../pages/CreatePostPage'
 import DashboardPage from '../pages/DashboardPage'
+import DraftsPage from '../pages/DraftsPage'
 import FacebookPagesPage from '../pages/FacebookPagesPage'
+import MediaLibraryPage from '../pages/MediaLibraryPage'
 import MessengerInboxPage from '../pages/MessengerInboxPage'
 import ProfilePage from '../pages/ProfilePage'
 import ReplyLogsPage from '../pages/ReplyLogsPage'
 import ReplySettingsPage from '../pages/ReplySettingsPage'
+import ScheduledPostsPage from '../pages/ScheduledPostsPage'
 import SettingsPage from '../pages/SettingsPage'
+import TasksAssignmentsPage from '../pages/TasksAssignmentsPage'
+import TeamMembersPage from '../pages/TeamMembersPage'
 import AdminActivityLogsPage from '../pages/admin/AdminActivityLogsPage'
 import AdminAnalyticsPage from '../pages/admin/AdminAnalyticsPage'
 import AdminAnnouncementsPage from '../pages/admin/AdminAnnouncementsPage'
@@ -50,18 +62,37 @@ export default function AppRoutes() {
 
         <Route path="/reset-password" element={<ResetPasswordPage />} />
 
-        {/* Customer Admin Dashboard Routes */}
+        {/* Customer Admin Dashboard Routes (all 20 SaaS pages + legacy redirects) */}
         <Route element={<ProtectedRoute />}>
           <Route element={<AppLayout />}>
             <Route path="/dashboard" element={<DashboardPage />} />
+            <Route path="/messenger" element={<MessengerInboxPage />} />
             <Route path="/comments" element={<CommentsPage />} />
-            <Route path="/inbox" element={<MessengerInboxPage />} />
-            <Route path="/pages" element={<FacebookPagesPage />} />
-            <Route path="/knowledge" element={<AiKnowledgePage />} />
+            <Route path="/content-calendar" element={<ContentCalendarPage />} />
+            <Route path="/create-post" element={<CreatePostPage />} />
+            <Route path="/scheduled-posts" element={<ScheduledPostsPage />} />
+            <Route path="/drafts" element={<DraftsPage />} />
+            <Route path="/media-library" element={<MediaLibraryPage />} />
+            <Route path="/ai-settings" element={<AiSettingsPage />} />
+            <Route path="/knowledge-base" element={<AiKnowledgePage />} />
+            <Route path="/automation-rules" element={<AutomationRulesPage />} />
+            <Route path="/facebook-pages" element={<FacebookPagesPage />} />
+            <Route path="/customers" element={<AudienceCustomersPage />} />
+            <Route path="/analytics" element={<AnalyticsReportsPage />} />
             <Route path="/reply-settings" element={<ReplySettingsPage />} />
-            <Route path="/reply-logs" element={<ReplyLogsPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/reply-history" element={<ReplyLogsPage />} />
+            <Route path="/team-members" element={<TeamMembersPage />} />
+            <Route path="/tasks" element={<TasksAssignmentsPage />} />
+            <Route path="/general-settings" element={<SettingsPage />} />
+            <Route path="/billing" element={<BillingPage />} />
             <Route path="/profile" element={<ProfilePage />} />
+
+            {/* Legacy aliases (preserve OAuth redirect /pages?oauth=... and old bookmarks) */}
+            <Route path="/pages" element={<FacebookPagesPage />} />
+            <Route path="/inbox" element={<Navigate to="/messenger" replace />} />
+            <Route path="/knowledge" element={<Navigate to="/knowledge-base" replace />} />
+            <Route path="/reply-logs" element={<Navigate to="/reply-history" replace />} />
+            <Route path="/settings" element={<Navigate to="/general-settings" replace />} />
           </Route>
         </Route>
 

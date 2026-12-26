@@ -3,9 +3,16 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'motion/react'
 import {
+  BarChart3,
   Bell,
   BookOpen,
+  CalendarDays,
+  CalendarClock,
+  CheckSquare,
+  CreditCard,
+  FileEdit,
   FileText,
+  Image,
   Inbox,
   LayoutDashboard,
   LogOut,
@@ -13,11 +20,16 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  PenSquare,
   Settings,
   Share2,
   Sliders,
+  Sparkles,
   User as UserIcon,
+  Users,
+  UsersRound,
   X,
+  Zap,
 } from 'lucide-react'
 import MjLogo from '../components/MjLogo'
 import PageTransition from '../components/PageTransition'
@@ -33,24 +45,56 @@ const APP_VERSION = 'v0.1.0'
 
 const NAV_GROUPS = [
   {
-    label: 'WORKSPACE',
-    items: [{ to: '/dashboard', label: 'Overview', icon: LayoutDashboard, end: true }],
+    label: 'OVERVIEW',
+    items: [{ to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, end: true }],
+  },
+  {
+    label: 'INBOX & ENGAGEMENT',
+    items: [
+      { to: '/messenger', label: 'Messenger Inbox', icon: Inbox },
+      { to: '/comments', label: 'Comment Manager', icon: MessageSquare },
+    ],
+  },
+  {
+    label: 'PUBLISHING',
+    items: [
+      { to: '/content-calendar', label: 'Content Calendar', icon: CalendarDays },
+      { to: '/create-post', label: 'Create Post', icon: PenSquare },
+      { to: '/scheduled-posts', label: 'Scheduled Posts', icon: CalendarClock },
+      { to: '/drafts', label: 'Drafts', icon: FileEdit },
+      { to: '/media-library', label: 'Media Library', icon: Image },
+    ],
   },
   {
     label: 'AUTOMATION',
     items: [
-      { to: '/comments', label: 'Comment Manager', icon: MessageSquare },
-      { to: '/inbox', label: 'Messenger Inbox', icon: Inbox },
-      { to: '/pages', label: 'Facebook Pages', icon: Share2 },
-      { to: '/knowledge', label: 'AI Knowledge Base', icon: BookOpen },
+      { to: '/ai-settings', label: 'AI Settings', icon: Sparkles },
+      { to: '/knowledge-base', label: 'AI Knowledge Base', icon: BookOpen },
+      { to: '/automation-rules', label: 'Automation Rules', icon: Zap },
+    ],
+  },
+  {
+    label: 'PAGE MANAGEMENT',
+    items: [
+      { to: '/facebook-pages', label: 'Facebook Pages', icon: Share2 },
+      { to: '/customers', label: 'Audience & Customers', icon: Users },
+      { to: '/analytics', label: 'Analytics & Reports', icon: BarChart3 },
     ],
   },
   {
     label: 'MANAGEMENT',
     items: [
       { to: '/reply-settings', label: 'Reply Settings', icon: Sliders },
-      { to: '/reply-logs', label: 'Reply History', icon: FileText },
-      { to: '/settings', label: 'General Settings', icon: Settings },
+      { to: '/reply-history', label: 'Reply History', icon: FileText },
+      { to: '/team-members', label: 'Team Members', icon: UsersRound },
+      { to: '/tasks', label: 'Tasks & Assignments', icon: CheckSquare },
+    ],
+  },
+  {
+    label: 'PREFERENCES',
+    items: [
+      { to: '/general-settings', label: 'General Settings', icon: Settings },
+      { to: '/billing', label: 'Subscription & Billing', icon: CreditCard },
     ],
   },
 ]
@@ -138,7 +182,7 @@ function NotificationBell() {
               <div className="mt-2 space-y-1.5">
                 {reauthPages > 0 && (
                   <Link
-                    to="/pages"
+                    to="/facebook-pages"
                     onClick={() => setOpen(false)}
                     className="block rounded-lg p-2 text-xs transition-colors hover:opacity-85"
                     style={{ backgroundColor: 'var(--bg-subtle)' }}
@@ -170,7 +214,7 @@ function NotificationBell() {
 
                 {failedMessages > 0 && (
                   <Link
-                    to="/inbox"
+                    to="/messenger"
                     onClick={() => setOpen(false)}
                     className="block rounded-lg p-2 text-xs transition-colors hover:opacity-85"
                     style={{ backgroundColor: 'var(--bg-subtle)' }}
@@ -187,7 +231,7 @@ function NotificationBell() {
 
                 {unreadMessages > 0 && (
                   <Link
-                    to="/inbox"
+                    to="/messenger"
                     onClick={() => setOpen(false)}
                     className="block rounded-lg p-2 text-xs transition-colors hover:opacity-85"
                     style={{ backgroundColor: 'var(--bg-subtle)' }}

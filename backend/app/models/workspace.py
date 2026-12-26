@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.ai_config import WorkspaceAICredential
     from app.models.comment import Comment
     from app.models.facebook_page import FacebookPage
     from app.models.knowledge import KnowledgeItem
@@ -52,4 +53,7 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     subscription: Mapped[Optional["Subscription"]] = relationship(
         back_populates="workspace", uselist=False, cascade="all, delete-orphan"
+    )
+    ai_credentials: Mapped[List["WorkspaceAICredential"]] = relationship(
+        back_populates="workspace", cascade="all, delete-orphan"
     )

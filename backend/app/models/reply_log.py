@@ -36,6 +36,9 @@ class ReplyLog(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
     )
     platform: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    reply_mode: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    ai_provider: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    ai_model: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     customer_name: Mapped[str] = mapped_column(String(150), nullable=False)
     original_text: Mapped[str] = mapped_column(Text, nullable=False)
     generated_reply: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

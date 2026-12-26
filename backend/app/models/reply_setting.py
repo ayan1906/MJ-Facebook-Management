@@ -27,5 +27,20 @@ class ReplySetting(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     default_messenger_reply: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     ai_reply_mode: Mapped[str] = mapped_column(String(32), default="balanced", nullable=False)
     reply_delay_seconds: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    active_ai_provider: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    comment_reply_mode: Mapped[str] = mapped_column(
+        String(24),
+        default="auto_reply",
+        server_default="auto_reply",
+        nullable=False,
+    )
+    messenger_reply_mode: Mapped[str] = mapped_column(
+        String(24),
+        default="auto_reply",
+        server_default="auto_reply",
+        nullable=False,
+    )
+    comment_ai_instruction: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    messenger_ai_instruction: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     workspace: Mapped["Workspace"] = relationship(back_populates="reply_setting")

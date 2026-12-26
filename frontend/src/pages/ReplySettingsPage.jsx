@@ -291,7 +291,7 @@ export default function ReplySettingsPage() {
           )
         })}
         <Link
-          to="/reply-logs"
+          to="/reply-history"
           className="ml-auto text-xs font-medium hover:underline"
           style={{ color: 'var(--text-secondary)' }}
         >
@@ -1001,19 +1001,24 @@ export default function ReplySettingsPage() {
         </>
       )}
 
-      {/* AI Reply placeholder (disabled - no AI provider configured yet) */}
-      <section className="mj-surface rounded-xl p-4 opacity-75">
-        <div className="flex items-center justify-between gap-2">
+      {/* AI Reply Settings Shortcut */}
+      <section className="mj-surface rounded-xl p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
               AI Reply Engine
             </h2>
             <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-              AI Knowledge Base powered replies are not configured yet and will be added in a future
-              phase.
+              Configure Gemini, OpenRouter, OpenAI, or xKiro provider preferences and channel system
+              instructions (UI preview).
             </p>
           </div>
-          <StatusBadge status="pending" label="Coming Soon" />
+          <Link
+            to="/ai-settings"
+            className="mj-btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
+          >
+            Open AI Settings →
+          </Link>
         </div>
       </section>
     </div>

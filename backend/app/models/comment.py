@@ -55,6 +55,9 @@ class Comment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     matched_rule_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     reply_status: Mapped[str] = mapped_column(String(32), default="pending", index=True, nullable=False)
     reply_mode: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
+    reply_mode_override: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    ai_provider: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    ai_model: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     reply_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     meta_reply_id: Mapped[Optional[str]] = mapped_column(
         String(128),
