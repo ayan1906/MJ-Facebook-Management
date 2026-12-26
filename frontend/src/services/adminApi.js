@@ -96,4 +96,8 @@ export const adminApi = {
     apiClient
       .patch(`/api/v1/admin/billing/payment-methods/${methodCode}`, payload)
       .then((r) => r.data),
+  listAdminInvoices: (params, options = {}) =>
+    apiClient.get('/api/v1/admin/billing/invoices', { params, ...options }).then((r) => r.data),
+  getAdminInvoiceDetail: (invoiceId, options = {}) =>
+    apiClient.get(`/api/v1/admin/billing/invoices/${invoiceId}`, options).then((r) => r.data),
 }

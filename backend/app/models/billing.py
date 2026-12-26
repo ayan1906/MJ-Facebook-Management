@@ -313,7 +313,7 @@ class SubscriptionEvent(UUIDPrimaryKeyMixin, Base):
 
 
 class Invoice(Base):
-    """Billing invoice placeholder model (generation implemented in a later step)."""
+    """Immutable billing invoice snapshot generated strictly from approved payments."""
 
     __tablename__ = "invoices"
     __table_args__ = (
@@ -321,6 +321,13 @@ class Invoice(Base):
         CheckConstraint(
             "status IN ('draft', 'issued', 'paid', 'void')",
             name="ck_invoices_status",
+        ),
+        Index(
+            "uq_invoices_one_per_payment",
+            "payment_id",
+            unique=True,
+            postgresql_where=text("payment_id IS NOT NULL"),
+            sqlite_where=text("payment_id IS NOT NULL"),
         ),
     )
 
@@ -349,6 +356,36 @@ class Invoice(Base):
     currency: Mapped[str] = mapped_column(String(8), default="BDT", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="draft", index=True, nullable=False)
     issued_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Immutable snapshot fields (preserved even if plan/workspace details change later)
+    workspace_name: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    customer_name: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    customer_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    plan_name: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    plan_slug: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    payment_method: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    transaction_id: Mapped[Optional[str]] = mapped_column(String(128), index=True, nullable=True)
+    payment_status: Mapped[Optional[str]] = mapped_column(
+        String(24),
+        default="approved",
+        server_default="approved",
+        nullable=True,
+    )
+    billing_period_start: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    billing_period_end: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    business_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    invoice_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        JSONBType,
+        default=dict,
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
@@ -358,3 +395,60 @@ class Invoice(Base):
     workspace: Mapped["Workspace"] = relationship(back_populates="invoices")
     subscription: Mapped[Optional["WorkspaceSubscription"]] = relationship(back_populates="invoices")
     payment: Mapped[Optional["BillingPayment"]] = relationship(back_populates="invoice")
+
+
+REMINDER_STAGES = ("7d_before", "3d_before", "1d_before", "on_expiry")
+REMINDER_DELIVERY_STATUSES = ("queued", "delivered", "dismissed")
+
+
+class RenewalReminder(Base):
+    """Idempotent in-app renewal reminder record (clearly distinguishes queued vs delivered)."""
+
+    __tablename__ = "renewal_reminders"
+    __table_args__ = (
+        CheckConstraint(
+            "stage IN ('7d_before', '3d_before', '1d_before', 'on_expiry')",
+            name="ck_renewal_reminders_stage",
+        ),
+        CheckConstraint(
+            "delivery_status IN ('queued', 'delivered', 'dismissed')",
+            name="ck_renewal_reminders_delivery_status",
+        ),
+        UniqueConstraint(
+            "subscription_id",
+            "stage",
+            name="uq_renewal_reminders_sub_stage",
+        ),
+        Index("ix_renewal_reminders_ws_status", "workspace_id", "delivery_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    subscription_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspace_subscriptions.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    stage: Mapped[str] = mapped_column(String(24), nullable=False)
+    channel: Mapped[str] = mapped_column(String(24), default="in_app", nullable=False)
+    delivery_status: Mapped[str] = mapped_column(
+        String(24),
+        default="queued",
+        index=True,
+        nullable=False,
+    )
+    scheduled_for: Mapped[date] = mapped_column(Date, index=True, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )

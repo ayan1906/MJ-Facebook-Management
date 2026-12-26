@@ -27,4 +27,13 @@ export const billingApi = {
 
   listPayments: (params = {}, options = {}) =>
     apiClient.get('/api/v1/billing/payments', { params, ...options }).then((r) => r.data),
+
+  listInvoices: (params = {}, options = {}) =>
+    apiClient.get('/api/v1/billing/invoices', { params, ...options }).then((r) => r.data),
+
+  getInvoiceDetail: (invoiceId, options = {}) =>
+    apiClient.get(`/api/v1/billing/invoices/${invoiceId}`, options).then((r) => r.data),
+
+  getRenewalStatus: (options = {}) =>
+    apiClient.get('/api/v1/billing/renewal', options).then((r) => r.data),
 }

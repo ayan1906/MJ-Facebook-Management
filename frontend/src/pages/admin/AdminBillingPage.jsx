@@ -60,6 +60,8 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
   const [selectedPaymentId, setSelectedPaymentId] = useState(null)
   const [adminNote, setAdminNote] = useState('')
   const [rejectionReason, setRejectionReason] = useState('')
+  const [invoiceSearch, setInvoiceSearch] = useState('')
+  const [selectedInvoiceId, setSelectedInvoiceId] = useState(null)
 
   // Payment method edit state
   const [editingMethod, setEditingMethod] = useState(null)
@@ -105,11 +107,32 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
     staleTime: STALE_TIME.SETTINGS,
   })
 
+  const invoicesQuery = useQuery({
+    queryKey: ['admin', user?.id, 'billing-invoices', invoiceSearch],
+    queryFn: ({ signal }) =>
+      adminApi.listAdminInvoices(
+        {
+          ...(invoiceSearch.trim() ? { search: invoiceSearch.trim() } : {}),
+          page: 1,
+          page_size: 50,
+        },
+        { signal },
+      ),
+    enabled: tab === 'invoices',
+  })
+
+  const invoiceDetailQuery = useQuery({
+    queryKey: ['admin', user?.id, 'billing-invoice-detail', selectedInvoiceId],
+    queryFn: ({ signal }) => adminApi.getAdminInvoiceDetail(selectedInvoiceId, { signal }),
+    enabled: Boolean(selectedInvoiceId),
+  })
+
   function invalidateBilling() {
     queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-payments'] })
     queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-payment-detail'] })
     queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-payment-methods'] })
     queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-plans'] })
+    queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'billing-invoices'] })
     queryClient.invalidateQueries({ queryKey: ['admin', user?.id, 'business-overview'] })
   }
 
@@ -230,6 +253,7 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
       <div className="flex flex-wrap gap-2 border-b pb-3" style={{ borderColor: 'var(--border-subtle)' }}>
         {[
           { id: 'payments', label: 'Payment Queue' },
+          { id: 'invoices', label: 'Invoices' },
           { id: 'methods', label: 'Payment Methods' },
           { id: 'plans', label: 'Plan Overview' },
         ].map((item) => (
@@ -352,6 +376,74 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
                           className="mj-btn-secondary rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer"
                         >
                           {p.status === 'pending' ? 'Review' : 'Details'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'invoices' && (
+        <div className="space-y-4">
+          <div className="mj-surface flex flex-col gap-3 rounded-xl p-3 sm:flex-row sm:items-center">
+            <div className="relative flex-1">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5"
+                style={{ color: 'var(--text-muted)' }}
+              />
+              <input
+                type="text"
+                value={invoiceSearch}
+                onChange={(e) => setInvoiceSearch(e.target.value)}
+                placeholder="Search invoice #, transaction ID, or workspace..."
+                className="mj-input w-full rounded-lg py-1.5 pl-8 pr-3 text-xs"
+              />
+            </div>
+            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Immutable snapshots (PDF export deferred)
+            </span>
+          </div>
+          {invoicesQuery.isLoading ? (
+            <TableSkeleton rows={4} columns={6} />
+          ) : (invoicesQuery.data?.items || []).length === 0 ? (
+            <EmptyState
+              title="No invoices found"
+              description="Approved payments automatically generate immutable invoices here."
+            />
+          ) : (
+            <div className="mj-surface overflow-x-auto rounded-xl p-4">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                    <th className="py-2 pr-3 font-medium">Invoice #</th>
+                    <th className="py-2 pr-3 font-medium">Workspace</th>
+                    <th className="py-2 pr-3 font-medium">Plan</th>
+                    <th className="py-2 pr-3 font-medium">Amount</th>
+                    <th className="py-2 pr-3 font-medium">TrxID</th>
+                    <th className="py-2 pr-3 font-medium">Issued</th>
+                    <th className="py-2 text-right font-medium">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invoicesQuery.data.items.map((inv) => (
+                    <tr key={inv.id} className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <td className="py-2.5 pr-3 font-mono font-medium">{inv.invoice_number}</td>
+                      <td className="py-2.5 pr-3">{inv.workspace_name || '—'}</td>
+                      <td className="py-2.5 pr-3">{inv.plan_name || '—'}</td>
+                      <td className="py-2.5 pr-3 font-medium">{formatBdt(inv.amount)}</td>
+                      <td className="py-2.5 pr-3 font-mono text-[11px]">{inv.transaction_id || '—'}</td>
+                      <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>{formatDate(inv.issued_at)}</td>
+                      <td className="py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedInvoiceId(inv.id)}
+                          className="mj-btn-secondary rounded-md px-2.5 py-1 text-[11px] cursor-pointer"
+                        >
+                          Details
                         </button>
                       </td>
                     </tr>
@@ -603,6 +695,29 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
                 )}
               </div>
             )}
+          </div>
+        )}
+      </Modal>
+
+      {/* Admin Invoice Detail Modal */}
+      <Modal
+        open={Boolean(selectedInvoiceId)}
+        title={invoiceDetailQuery.data ? `Invoice ${invoiceDetailQuery.data.invoice_number}` : 'Invoice Details'}
+        onClose={() => setSelectedInvoiceId(null)}
+      >
+        {invoiceDetailQuery.isLoading || !invoiceDetailQuery.data ? (
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Loading invoice...</p>
+        ) : (
+          <div className="mj-surface-subtle grid grid-cols-2 gap-2.5 rounded-lg p-3 text-xs">
+            <div><p style={{ color: 'var(--text-muted)' }}>Issued By</p><p className="font-medium">{invoiceDetailQuery.data.business_name || '—'}</p></div>
+            <div><p style={{ color: 'var(--text-muted)' }}>Status</p><StatusBadge status="connected" label={invoiceDetailQuery.data.status} /></div>
+            <div><p style={{ color: 'var(--text-muted)' }}>Workspace</p><p className="font-medium">{invoiceDetailQuery.data.workspace_name || '—'}</p></div>
+            <div><p style={{ color: 'var(--text-muted)' }}>Customer</p><p className="font-medium">{invoiceDetailQuery.data.customer_email || '—'}</p></div>
+            <div><p style={{ color: 'var(--text-muted)' }}>Plan</p><p className="font-medium">{invoiceDetailQuery.data.plan_name || '—'}</p></div>
+            <div><p style={{ color: 'var(--text-muted)' }}>Amount</p><p className="font-semibold">{formatBdt(invoiceDetailQuery.data.amount)} {invoiceDetailQuery.data.currency}</p></div>
+            <div><p style={{ color: 'var(--text-muted)' }}>Method</p><p className="font-medium">{methodLabel(invoiceDetailQuery.data.payment_method)}</p></div>
+            <div><p style={{ color: 'var(--text-muted)' }}>Transaction ID</p><p className="font-mono text-[11px]">{invoiceDetailQuery.data.transaction_id || '—'}</p></div>
+            <div className="col-span-2"><p style={{ color: 'var(--text-muted)' }}>Billing Period</p><p className="font-medium">{formatDate(invoiceDetailQuery.data.billing_period_start)} – {formatDate(invoiceDetailQuery.data.billing_period_end)}</p></div>
           </div>
         )}
       </Modal>

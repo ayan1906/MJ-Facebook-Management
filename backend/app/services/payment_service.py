@@ -19,10 +19,16 @@ from app.models.billing import (
 )
 from app.models.user import User
 from app.services.audit_service import record_audit_log
+from app.services.invoice_service import (
+    generate_invoice_for_approved_payment,
+    is_subscription_renewal_eligible,
+)
 from app.services.subscription_service import (
     BillingServiceError,
     PaymentVerificationRequiredError,
     activate_paid_subscription_with_verified_payment,
+    add_one_calendar_month,
+    ensure_utc,
     expire_due_subscriptions,
     get_active_subscription,
     get_public_plan_by_id,
@@ -400,17 +406,28 @@ def approve_payment(
         actor_id=admin_user_id,
         commit=False,
     )
+    # Check active paid subscription: allow seamless non-overlapping SAME-PLAN renewal within 7-day window;
+    # block different-plan silent overwrites and premature double renewals!
     existing_active = get_active_subscription(
         db,
         payment.workspace_id,
         expire_if_due=False,
         now=ref_now,
     )
+    is_renewal_extension = False
     if existing_active is not None and existing_active.plan is not None and not is_free_plan(existing_active.plan):
-        raise PaymentConflictError(
-            "Workspace already has an active paid subscription. Resolve or cancel it before approving another payment.",
-            code="active_paid_subscription_conflict",
-        )
+        if existing_active.plan_id != plan.id:
+            raise PaymentConflictError(
+                "Workspace already has an active paid subscription. Resolve or cancel it before approving another payment.",
+                code="active_paid_subscription_conflict",
+            )
+        eligible, _days_left = is_subscription_renewal_eligible(existing_active, now=ref_now)
+        if not eligible:
+            raise PaymentConflictError(
+                "Current subscription is not yet eligible for renewal (renewal opens 7 days before expiry). Prevented double renewal.",
+                code="renewal_not_yet_eligible",
+            )
+        is_renewal_extension = True
 
     # Atomic conditional state transition (guarantees at-most-one winner across concurrent workers)
     claimed = db.execute(
@@ -438,16 +455,56 @@ def approve_payment(
     db.refresh(payment)
 
     try:
-        sub = activate_paid_subscription_with_verified_payment(
+        if is_renewal_extension and existing_active is not None:
+            # Extend seamlessly from previous expires_at (no overlapping period, no lost days!)
+            period_start = ensure_utc(existing_active.expires_at) if existing_active.expires_at else ref_now
+            period_end = add_one_calendar_month(period_start)
+            existing_active.expires_at = period_end
+            payment.subscription_id = existing_active.id
+            sub = existing_active
+            db.flush()
+            record_subscription_event(
+                db,
+                workspace_id=payment.workspace_id,
+                subscription_id=sub.id,
+                event_type="subscription_renewed",
+                previous_status="active",
+                new_status="active",
+                actor_id=admin_user_id,
+                metadata={
+                    "payment_id": str(payment.id),
+                    "plan_id": str(plan.id),
+                    "plan_slug": plan.slug,
+                    "billing_period_start": period_start.isoformat(),
+                    "billing_period_end": period_end.isoformat(),
+                },
+            )
+        else:
+            sub = activate_paid_subscription_with_verified_payment(
+                db,
+                workspace_id=payment.workspace_id,
+                plan=plan,
+                payment=payment,
+                actor_id=admin_user_id,
+                now=ref_now,
+                commit=False,
+                allow_replace_paid=False,
+            )
+            period_start = ensure_utc(sub.starts_at) if sub.starts_at else ref_now
+            period_end = ensure_utc(sub.expires_at) if sub.expires_at else ref_now
+
+        # Generate immutable invoice snapshot ATOMICALLY in the same DB transaction
+        generate_invoice_for_approved_payment(
             db,
-            workspace_id=payment.workspace_id,
-            plan=plan,
             payment=payment,
-            actor_id=admin_user_id,
-            now=ref_now,
+            subscription=sub,
+            plan=plan,
+            billing_period_start=period_start,
+            billing_period_end=period_end,
+            issued_at=ref_now,
             commit=False,
-            allow_replace_paid=False,
         )
+
         record_subscription_event(
             db,
             workspace_id=payment.workspace_id,
@@ -463,12 +520,13 @@ def approve_payment(
                 "payment_method": payment.payment_method,
                 "amount": str(payment.amount),
                 "currency": payment.currency,
+                "is_renewal": is_renewal_extension,
             },
         )
         record_audit_log(
             db,
             admin_user_id=admin_user_id,
-            action_type="approve_billing_payment",
+            action_type="approve_renewal_payment" if is_renewal_extension else "approve_billing_payment",
             target_type="billing_payment",
             target_id=str(payment.id),
             result="success",
@@ -479,6 +537,7 @@ def approve_payment(
                 "payment_method": payment.payment_method,
                 "amount": str(payment.amount),
                 "currency": payment.currency,
+                "is_renewal": is_renewal_extension,
             },
         )
         db.commit()

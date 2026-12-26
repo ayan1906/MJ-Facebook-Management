@@ -11,10 +11,17 @@ from app.database.session import get_db
 from app.models.billing import (
     BillingPayment,
     BillingPaymentMethod,
+    Invoice,
     SubscriptionPlan,
     WorkspaceSubscription,
 )
 from app.models.user import User
+from app.services.invoice_service import (
+    InvoiceNotFoundError,
+    get_workspace_invoice,
+    get_workspace_renewal_status,
+    list_workspace_invoices,
+)
 from app.services.payment_service import (
     PaymentConflictError,
     PaymentValidationError,
@@ -349,3 +356,77 @@ def get_my_usage(
 ) -> dict[str, Any]:
     """Return real usage vs active plan limits for the authenticated workspace."""
     return get_workspace_usage_summary(db, current_user.workspace_id)
+
+
+def _serialize_invoice(inv: Invoice) -> dict[str, Any]:
+    """Customer-safe immutable invoice snapshot (never exposes internal admin notes or secrets)."""
+    return {
+        "id": str(inv.id),
+        "invoice_number": inv.invoice_number,
+        "workspace_name": inv.workspace_name,
+        "customer_name": inv.customer_name,
+        "customer_email": inv.customer_email,
+        "plan_name": inv.plan_name,
+        "plan_slug": inv.plan_slug,
+        "payment_method": inv.payment_method,
+        "transaction_id": inv.transaction_id,
+        "payment_status": inv.payment_status,
+        "amount": _format_money(inv.amount),
+        "currency": inv.currency,
+        "status": inv.status,
+        "billing_period_start": (
+            ensure_utc(inv.billing_period_start).isoformat() if inv.billing_period_start else None
+        ),
+        "billing_period_end": (
+            ensure_utc(inv.billing_period_end).isoformat() if inv.billing_period_end else None
+        ),
+        "issued_at": ensure_utc(inv.issued_at).isoformat() if inv.issued_at else None,
+        "business_name": inv.business_name,
+        "pdf_supported": False,
+    }
+
+
+@router.get("/invoices")
+def list_my_invoices(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return paginated immutable invoices strictly for the authenticated workspace."""
+    rows, total = list_workspace_invoices(
+        db,
+        current_user.workspace_id,
+        limit=page_size,
+        offset=(page - 1) * page_size,
+    )
+    return {
+        "pdf_supported": False,
+        "items": [_serialize_invoice(r) for r in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.get("/invoices/{invoice_id}")
+def get_my_invoice_detail(
+    invoice_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return one invoice snapshot owned by the authenticated workspace."""
+    try:
+        inv = get_workspace_invoice(db, current_user.workspace_id, invoice_id)
+    except InvoiceNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.message) from exc
+    return _serialize_invoice(inv)
+
+
+@router.get("/renewal")
+def get_my_renewal_status(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return manual monthly renewal eligibility, pending renewal status, and in-app reminders."""
+    return get_workspace_renewal_status(db, current_user.workspace_id)

@@ -105,6 +105,7 @@ export default function BillingPage() {
   const [transactionId, setTransactionId] = useState('')
   const [senderRef, setSenderRef] = useState('')
   const [paymentSubmittedRef, setPaymentSubmittedRef] = useState(null)
+  const [selectedInvoiceId, setSelectedInvoiceId] = useState(null)
 
   const plansQuery = useQuery({
     queryKey: ['billing', 'plans'],
@@ -143,11 +144,31 @@ export default function BillingPage() {
     staleTime: STALE_TIME.LIST,
   })
 
+  const invoicesQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-invoices'],
+    queryFn: ({ signal }) => billingApi.listInvoices({ page: 1, page_size: 20 }, { signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const invoiceDetailQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-invoice-detail', selectedInvoiceId],
+    queryFn: ({ signal }) => billingApi.getInvoiceDetail(selectedInvoiceId, { signal }),
+    enabled: Boolean(selectedInvoiceId),
+  })
+
+  const renewalQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-renewal'],
+    queryFn: ({ signal }) => billingApi.getRenewalStatus({ signal }),
+    staleTime: STALE_TIME.LIST,
+  })
+
   function invalidateAll() {
     queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-subscription'] })
     queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
     queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-payments'] })
     queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-history'] })
+    queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-invoices'] })
+    queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-renewal'] })
   }
 
   const selectPlanMutation = useMutation({
@@ -197,6 +218,9 @@ export default function BillingPage() {
   const enabledMethods = methodsQuery.data?.items || []
   const paymentHistory = paymentsQuery.data?.items || []
   const subHistory = historyQuery.data?.items || []
+  const invoices = invoicesQuery.data?.items || []
+  const invoiceDetail = invoiceDetailQuery.data || null
+  const renewal = renewalQuery.data || null
 
   const selectedMethod = enabledMethods.find((m) => m.method_code === selectedMethodCode) || null
 
@@ -323,13 +347,39 @@ export default function BillingPage() {
                   </div>
                 </div>
               </div>
-              <a
-                href="#available-plans"
-                className="mj-btn-primary inline-flex w-fit items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium"
-              >
-                <span>Upgrade / Change Plan</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </a>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href="#available-plans"
+                  className="mj-btn-primary inline-flex w-fit items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium"
+                >
+                  <span>Upgrade / Change Plan</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </a>
+                {renewal?.eligible_for_renewal && renewal?.current_plan && (
+                  <button
+                    type="button"
+                    disabled={renewal.has_pending_renewal_payment}
+                    onClick={() => {
+                      setCheckoutPlan(renewal.current_plan)
+                      setPaymentSubmittedRef(null)
+                      setTransactionId('')
+                      setSenderRef('')
+                      setSelectedMethodCode(enabledMethods[0]?.method_code || '')
+                    }}
+                    className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {renewal.has_pending_renewal_payment ? 'Renewal Pending' : 'Renew Plan'}
+                  </button>
+                )}
+              </div>
+              {renewal?.reminders?.length > 0 && (
+                <div className="mj-surface-subtle space-y-1 rounded-lg p-2.5 text-[11px]">
+                  <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Renewal Reminder ({renewal.reminders[0].delivery_status})
+                  </p>
+                  <p style={{ color: 'var(--text-secondary)' }}>{renewal.reminders[0].message}</p>
+                </div>
+              )}
             </section>
 
             <section className="mj-surface rounded-xl p-5 space-y-3.5 lg:col-span-7">
@@ -532,6 +582,69 @@ export default function BillingPage() {
             )}
           </section>
 
+          {/* Invoices */}
+          <section className="mj-surface rounded-xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Invoices
+              </h3>
+              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Immutable receipts (PDF download not enabled yet)
+              </span>
+            </div>
+            {invoices.length === 0 ? (
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                No invoices issued yet. Invoices are generated automatically when payments are
+                approved.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                      <th className="py-2 pr-3 font-medium">Invoice #</th>
+                      <th className="py-2 pr-3 font-medium">Plan</th>
+                      <th className="py-2 pr-3 font-medium">Amount</th>
+                      <th className="py-2 pr-3 font-medium">Billing Period</th>
+                      <th className="py-2 pr-3 font-medium">Issued</th>
+                      <th className="py-2 text-right font-medium">View</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {invoices.map((inv) => (
+                      <tr key={inv.id} className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <td className="py-2.5 pr-3 font-mono font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {inv.invoice_number}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-secondary)' }}>
+                          {inv.plan_name || '—'}
+                        </td>
+                        <td className="py-2.5 pr-3 font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {formatBdt(inv.amount)}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
+                          {formatDate(inv.billing_period_start)} – {formatDate(inv.billing_period_end)}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
+                          {formatDate(inv.issued_at)}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedInvoiceId(inv.id)}
+                            className="mj-btn-secondary rounded-md px-2.5 py-1 text-[11px] cursor-pointer"
+                          >
+                            Details
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
           {/* Subscription History */}
           <section className="mj-surface rounded-xl p-5 space-y-3">
             <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -580,6 +693,66 @@ export default function BillingPage() {
           </section>
         </>
       )}
+
+      {/* Invoice Detail Modal */}
+      <Modal
+        open={Boolean(selectedInvoiceId)}
+        title={invoiceDetail ? `Invoice ${invoiceDetail.invoice_number}` : 'Invoice Details'}
+        onClose={() => setSelectedInvoiceId(null)}
+      >
+        {invoiceDetailQuery.isLoading || !invoiceDetail ? (
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            Loading invoice...
+          </p>
+        ) : (
+          <div className="space-y-3 text-xs">
+            <div className="mj-surface-subtle grid grid-cols-2 gap-2.5 rounded-lg p-3">
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Issued By</p>
+                <p className="font-medium">{invoiceDetail.business_name || '—'}</p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Status</p>
+                <StatusBadge status="connected" label={invoiceDetail.status} />
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Workspace</p>
+                <p className="font-medium">{invoiceDetail.workspace_name || '—'}</p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Customer Email</p>
+                <p className="font-medium">{invoiceDetail.customer_email || '—'}</p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Plan</p>
+                <p className="font-medium">{invoiceDetail.plan_name || '—'}</p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Amount</p>
+                <p className="font-semibold">{formatBdt(invoiceDetail.amount)} {invoiceDetail.currency}</p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Method</p>
+                <p className="font-medium">{methodLabel(invoiceDetail.payment_method)}</p>
+              </div>
+              <div>
+                <p style={{ color: 'var(--text-muted)' }}>Transaction ID</p>
+                <p className="font-mono text-[11px]">{invoiceDetail.transaction_id || '—'}</p>
+              </div>
+              <div className="col-span-2">
+                <p style={{ color: 'var(--text-muted)' }}>Billing Period</p>
+                <p className="font-medium">
+                  {formatDate(invoiceDetail.billing_period_start)} – {formatDate(invoiceDetail.billing_period_end)}
+                </p>
+              </div>
+            </div>
+            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              PDF export is deferred because server-side object storage and PDF rendering are not
+              configured yet.
+            </p>
+          </div>
+        )}
+      </Modal>
 
       {/* Confirm Plan Selection Modal */}
       <Modal

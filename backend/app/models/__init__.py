@@ -5,6 +5,7 @@ from app.models.billing import (
     BillingPayment,
     BillingPaymentMethod,
     Invoice,
+    RenewalReminder,
     SubscriptionEvent,
     SubscriptionPlan,
     UsageRecord,
@@ -57,4 +58,5 @@ __all__ = [
     "UsageRecord",
     "SubscriptionEvent",
     "Invoice",
+    "RenewalReminder",
 ]

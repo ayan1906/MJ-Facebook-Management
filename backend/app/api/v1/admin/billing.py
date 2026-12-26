@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 import uuid
@@ -13,6 +13,8 @@ from app.database.session import get_db
 from app.models.billing import (
     BillingPayment,
     BillingPaymentMethod,
+    Invoice,
+    RenewalReminder,
     SubscriptionEvent,
     SubscriptionPlan,
     UsageRecord,
@@ -25,6 +27,11 @@ from app.models.reply_log import ReplyLog
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.services.audit_service import record_audit_log
+from app.services.invoice_service import (
+    InvoiceNotFoundError,
+    get_admin_invoice_detail,
+    list_admin_invoices,
+)
 from app.services.payment_service import (
     PaymentConflictError,
     PaymentNotFoundError,
@@ -585,6 +592,14 @@ def get_business_overview(
 
     methods = list_all_payment_methods(db)
     enabled_method_count = sum(1 for m in methods if is_payment_method_usable(m))
+    queued_reminders_count = int(
+        db.scalar(
+            select(func.count(RenewalReminder.id)).where(
+                RenewalReminder.delivery_status == "queued"
+            )
+        )
+        or 0
+    )
     alerts: list[dict[str, str]] = []
     if enabled_method_count == 0:
         alerts.append({
@@ -724,6 +739,7 @@ def get_business_overview(
                 for p in rejected_rows
             ],
             "system_alerts": alerts,
+            "queued_renewal_reminders": queued_reminders_count,
         },
     }
 
@@ -1046,3 +1062,81 @@ def manage_workspace_subscription(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail="Unsupported action. Use activate_complimentary, extend, suspend, or cancel.",
     )
+
+
+def _serialize_admin_invoice(inv: Invoice) -> dict[str, Any]:
+    return {
+        "id": str(inv.id),
+        "invoice_number": inv.invoice_number,
+        "workspace_id": str(inv.workspace_id),
+        "workspace_name": inv.workspace_name,
+        "subscription_id": str(inv.subscription_id) if inv.subscription_id else None,
+        "payment_id": str(inv.payment_id) if inv.payment_id else None,
+        "customer_name": inv.customer_name,
+        "customer_email": inv.customer_email,
+        "plan_name": inv.plan_name,
+        "plan_slug": inv.plan_slug,
+        "payment_method": inv.payment_method,
+        "transaction_id": inv.transaction_id,
+        "payment_status": inv.payment_status,
+        "amount": _format_money(inv.amount),
+        "currency": inv.currency,
+        "status": inv.status,
+        "billing_period_start": (
+            ensure_utc(inv.billing_period_start).isoformat() if inv.billing_period_start else None
+        ),
+        "billing_period_end": (
+            ensure_utc(inv.billing_period_end).isoformat() if inv.billing_period_end else None
+        ),
+        "issued_at": ensure_utc(inv.issued_at).isoformat() if inv.issued_at else None,
+        "business_name": inv.business_name,
+        "pdf_supported": False,
+    }
+
+
+@router.get("/invoices")
+def list_all_admin_invoices(
+    search: Optional[str] = Query(default=None, max_length=128),
+    workspace_id: Optional[uuid.UUID] = Query(default=None),
+    plan: Optional[str] = Query(default=None),
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    admin_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List immutable billing invoices across all workspaces (Main Admin only)."""
+    _ = admin_user
+    rows, total = list_admin_invoices(
+        db,
+        search=search,
+        workspace_id=workspace_id,
+        plan_slug=plan,
+        date_from=date_from,
+        date_to=date_to,
+        limit=page_size,
+        offset=(page - 1) * page_size,
+    )
+    return {
+        "pdf_supported": False,
+        "items": [_serialize_admin_invoice(r) for r in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.get("/invoices/{invoice_id}")
+def get_admin_invoice(
+    invoice_id: uuid.UUID,
+    admin_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return full immutable invoice snapshot (Main Admin only)."""
+    _ = admin_user
+    try:
+        inv = get_admin_invoice_detail(db, invoice_id)
+    except InvoiceNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.message) from exc
+    return _serialize_admin_invoice(inv)
