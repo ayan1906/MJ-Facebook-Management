@@ -3,6 +3,7 @@ from app.models.announcement import Announcement
 from app.models.audit_log import AdminAuditLog
 from app.models.comment import Comment
 from app.models.comment_reply_rule import CommentReplyRule
+from app.models.customer_contact import CustomerContact
 from app.models.facebook_page import FacebookPage
 from app.models.knowledge import KnowledgeItem
 from app.models.messenger import MessengerConversation, MessengerMessage
@@ -39,4 +40,5 @@ __all__ = [
     "MetaOAuthSession",
     "MetaWebhookEvent",
     "WorkspaceAICredential",
+    "CustomerContact",
 ]

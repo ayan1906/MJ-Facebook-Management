@@ -34,6 +34,7 @@ from app.services.ai_reply_service import (
     generate_ai_reply_for_channel,
     resolve_reply_mode,
 )
+from app.services.contact_capture_service import upsert_customer_contact_from_event
 
 logger = logging.getLogger(__name__)
 
@@ -586,6 +587,23 @@ def process_comment_event(
         comment.processed_at = now
         db.commit()
         return comment
+
+    # Non-blocking zero-token customer lead/contact extraction (phone, email, labeled address)
+    try:
+        upsert_customer_contact_from_event(
+            db,
+            workspace_id=page.workspace_id,
+            facebook_page_id=page.id,
+            external_user_id=sender_id,
+            customer_name=comment.customer_name,
+            message_text=message,
+            source_channel="comment",
+            source_ref_id=fb_comment_id,
+            contacted_at=comment_created_at or now,
+        )
+    except Exception:
+        db.rollback()
+        logger.warning("customer_contact_capture_failed channel=comment comment_id=%s", fb_comment_id)
 
     reply_setting = db.scalar(
         select(ReplySetting).where(ReplySetting.workspace_id == page.workspace_id)

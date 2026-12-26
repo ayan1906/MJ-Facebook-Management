@@ -33,6 +33,7 @@ from app.services.ai_reply_service import (
     generate_ai_reply_for_channel,
     resolve_reply_mode,
 )
+from app.services.contact_capture_service import upsert_customer_contact_from_event
 
 logger = logging.getLogger(__name__)
 
@@ -913,6 +914,24 @@ def process_messenger_event(
         verb,
         len(text),
     )
+
+    # Non-blocking zero-token customer lead/contact extraction (phone, email, labeled address)
+    if text.strip():
+        try:
+            upsert_customer_contact_from_event(
+                db,
+                workspace_id=page.workspace_id,
+                facebook_page_id=page.id,
+                external_user_id=psid,
+                customer_name=conv.customer_name,
+                message_text=text,
+                source_channel="messenger",
+                source_ref_id=meta_mid,
+                contacted_at=ev_utc,
+            )
+        except Exception:
+            db.rollback()
+            logger.warning("customer_contact_capture_failed channel=messenger conv=%s", conv.id)
 
     # Check global Messenger switch, per-Page Messenger switch, per-conversation toggle & readiness
     reply_setting = db.scalar(
