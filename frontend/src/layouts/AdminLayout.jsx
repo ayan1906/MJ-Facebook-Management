@@ -10,6 +10,7 @@ import {
   CreditCard,
   FileBarChart,
   FileText,
+  Gift,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -82,6 +83,7 @@ const ADMIN_NAV_GROUPS = [
     items: [
       { to: '/admin/plans', label: 'Subscription Plans', icon: Layers },
       { to: '/admin/subscriptions', label: 'Customer Subscriptions', icon: CreditCard },
+      { to: '/admin/complimentary-plans', label: 'Complimentary Plans', icon: Gift },
       { to: '/admin/payments', label: 'Payment History', icon: Receipt },
     ],
   },

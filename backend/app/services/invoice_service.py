@@ -21,6 +21,7 @@ from app.models.workspace import Workspace
 from app.services.subscription_service import (
     BillingServiceError,
     ensure_utc,
+    get_complimentary_subscription_ids,
     is_free_plan,
 )
 from app.services.usage_service import current_business_date
@@ -315,10 +316,15 @@ def queue_due_renewal_reminders(
         stmt = stmt.where(WorkspaceSubscription.workspace_id == workspace_id)
 
     subs = list(db.scalars(stmt).all())
+    if not subs:
+        return []
+    comp_ids = get_complimentary_subscription_ids(db, [s.id for s in subs])
     created: list[RenewalReminder] = []
 
     for sub in subs:
         if sub.plan is None or is_free_plan(sub.plan):
+            continue
+        if sub.id in comp_ids:
             continue
         eligible, days_left = is_subscription_renewal_eligible(sub, now=ref_now)
         if not eligible or days_left is None:
@@ -384,7 +390,8 @@ def get_workspace_renewal_status(
         .order_by(WorkspaceSubscription.created_at.desc())
         .limit(1)
     )
-    eligible, days_left = is_subscription_renewal_eligible(sub, now=ref_now)
+    is_comp = bool(sub is not None and sub.id in get_complimentary_subscription_ids(db, [sub.id]))
+    eligible, days_left = (False, None) if is_comp else is_subscription_renewal_eligible(sub, now=ref_now)
 
     pending_payment = None
     if sub is not None and sub.plan is not None:

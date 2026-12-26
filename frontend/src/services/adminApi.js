@@ -100,4 +100,14 @@ export const adminApi = {
     apiClient.get('/api/v1/admin/billing/invoices', { params, ...options }).then((r) => r.data),
   getAdminInvoiceDetail: (invoiceId, options = {}) =>
     apiClient.get(`/api/v1/admin/billing/invoices/${invoiceId}`, options).then((r) => r.data),
+  getComplimentarySummary: (options = {}) =>
+    apiClient.get('/api/v1/admin/billing/complimentary/summary', options).then((r) => r.data),
+  listComplimentaryGrants: (params, options = {}) =>
+    apiClient
+      .get('/api/v1/admin/billing/complimentary', { params, ...options })
+      .then((r) => r.data),
+  getComplimentaryDetail: (subscriptionId, options = {}) =>
+    apiClient
+      .get(`/api/v1/admin/billing/complimentary/${subscriptionId}`, options)
+      .then((r) => r.data),
 }

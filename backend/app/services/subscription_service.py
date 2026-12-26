@@ -1,4 +1,5 @@
 import calendar
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -119,6 +120,89 @@ def calculate_remaining_days(
 def is_free_plan(plan: SubscriptionPlan) -> bool:
     """Return True when a plan has zero monthly price."""
     return Decimal(plan.monthly_price) == Decimal("0.00")
+
+
+COMPLIMENTARY_EVENT_TYPE = "admin_complimentary_activation"
+COMPLIMENTARY_REVOKED_EVENT_TYPE = "admin_complimentary_revoked"
+
+
+def get_complimentary_subscription_ids(
+    db: Session,
+    subscription_ids: Optional[Iterable[uuid.UUID]] = None,
+) -> set[uuid.UUID]:
+    """Return subscription IDs granted as complimentary (and NOT backed by an approved payment).
+
+    Single source of truth reused by customer billing, admin overview/MRR,
+    renewal reminders, and complimentary management endpoints.
+    """
+    stmt = select(SubscriptionEvent.subscription_id).where(
+        SubscriptionEvent.event_type == COMPLIMENTARY_EVENT_TYPE,
+        SubscriptionEvent.subscription_id.is_not(None),
+    )
+    if subscription_ids is not None:
+        id_list = [sid for sid in set(subscription_ids) if sid is not None]
+        if not id_list:
+            return set()
+        stmt = stmt.where(SubscriptionEvent.subscription_id.in_(id_list))
+
+    candidate_ids = {sid for sid in db.scalars(stmt).all() if sid is not None}
+    if not candidate_ids:
+        return set()
+
+    # Safety guard: a subscription linked to an approved BillingPayment is always paid.
+    paid_ids = {
+        sid
+        for sid in db.scalars(
+            select(BillingPayment.subscription_id).where(
+                BillingPayment.subscription_id.in_(candidate_ids),
+                BillingPayment.status == "approved",
+            )
+        ).all()
+        if sid is not None
+    }
+    return candidate_ids - paid_ids
+
+
+def is_complimentary_subscription(
+    db: Session,
+    subscription: Optional[WorkspaceSubscription],
+) -> bool:
+    """Return True if the given subscription is a complimentary grant."""
+    if subscription is None:
+        return False
+    return subscription.id in get_complimentary_subscription_ids(db, [subscription.id])
+
+
+def get_revoked_complimentary_ids(
+    db: Session,
+    subscription_ids: Iterable[uuid.UUID],
+) -> set[uuid.UUID]:
+    """Return complimentary subscription IDs revoked via admin_complimentary_revoked."""
+    id_list = [sid for sid in set(subscription_ids) if sid is not None]
+    if not id_list:
+        return set()
+    rows = db.scalars(
+        select(SubscriptionEvent.subscription_id).where(
+            SubscriptionEvent.subscription_id.in_(id_list),
+            SubscriptionEvent.event_type == COMPLIMENTARY_REVOKED_EVENT_TYPE,
+        )
+    ).all()
+    return {sid for sid in rows if sid is not None}
+
+
+def get_subscription_grant_type(
+    subscription: Optional[WorkspaceSubscription],
+    *,
+    complimentary_ids: set[uuid.UUID],
+) -> str:
+    """Classify a subscription as 'none', 'complimentary', 'free', or 'paid'."""
+    if subscription is None:
+        return "none"
+    if subscription.id in complimentary_ids:
+        return "complimentary"
+    if subscription.plan is not None and is_free_plan(subscription.plan):
+        return "free"
+    return "paid"
 
 
 def record_subscription_event(

@@ -35,6 +35,7 @@ import AdminAnnouncementsPage from '../pages/admin/AdminAnnouncementsPage'
 import AdminAutomationsPage from '../pages/admin/AdminAutomationsPage'
 import AdminBillingPage from '../pages/admin/AdminBillingPage'
 import AdminBusinessOverviewPage from '../pages/admin/AdminBusinessOverviewPage'
+import AdminComplimentaryPlansPage from '../pages/admin/AdminComplimentaryPlansPage'
 import AdminDashboardPage from '../pages/admin/AdminDashboardPage'
 import AdminPagesPage from '../pages/admin/AdminPagesPage'
 import AdminSettingsPage from '../pages/admin/AdminSettingsPage'
@@ -118,6 +119,7 @@ export default function AppRoutes() {
             <Route path="analytics/usage" element={<AdminAnalyticsPage key="an-use" initialTab="usage" title="Usage Reports" />} />
             <Route path="plans" element={<AdminBillingPage key="bill-plans" initialTab="plans" title="Subscription Plans" />} />
             <Route path="subscriptions" element={<AdminBillingPage key="bill-subs" initialTab="subscriptions" title="Customer Subscriptions" />} />
+            <Route path="complimentary-plans" element={<AdminComplimentaryPlansPage />} />
             <Route path="payments" element={<AdminBillingPage key="bill-pay" initialTab="payments" title="Payment History" />} />
             <Route path="system" element={<AdminSystemPage title="System Health" />} />
             <Route path="api-monitoring" element={<AdminSystemPage title="API Monitoring" />} />

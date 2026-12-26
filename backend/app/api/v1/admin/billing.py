@@ -48,12 +48,19 @@ from app.services.payment_service import (
     update_payment_method,
 )
 from app.services.subscription_service import (
+    COMPLIMENTARY_EVENT_TYPE,
+    COMPLIMENTARY_REVOKED_EVENT_TYPE,
     add_calendar_months,
     add_one_calendar_month,
     calculate_monthly_period,
+    calculate_remaining_days,
     ensure_utc,
     expire_due_subscriptions,
     get_active_subscription,
+    get_complimentary_subscription_ids,
+    get_revoked_complimentary_ids,
+    get_subscription_grant_type,
+    is_complimentary_subscription,
     is_free_plan,
     record_subscription_event,
 )
@@ -336,6 +343,7 @@ SUPPORTED_MANAGE_ACTIONS = (
     "upgrade",
     "downgrade",
     "activate_complimentary",
+    "revoke_complimentary",
     "extend",
     "custom_expiry",
     "suspend",
@@ -353,8 +361,10 @@ class AdminManageSubscriptionRequest(BaseModel):
     duration_months: Optional[int] = Field(default=None, ge=1, le=36)
     starts_at: Optional[datetime] = None
     custom_expires_at: Optional[datetime] = None
+    no_expiry: bool = False
     effective_mode: str = Field(default="immediate", max_length=24)  # immediate | next_cycle
     reason: str = Field(min_length=3, max_length=1000)
+    internal_note: Optional[str] = Field(default=None, max_length=1000)
 
 
 def _get_suspended_subscription_ids(
@@ -619,16 +629,19 @@ def get_business_overview(
         ).all()
         suspended_ws_count = len(set(suspended_ws_rows) - active_ws_ids_for_suspended)
 
+    comp_sub_ids = get_complimentary_subscription_ids(db, [s.id for s in active_subs])
     slug_counts: dict[str, int] = {"free": 0, "pro": 0, "ultra": 0, "business": 0}
     mrr_dec = Decimal("0.00")
     active_ws_ids: set[uuid.UUID] = set()
+    paid_active_count = 0
     for s in active_subs:
         active_ws_ids.add(s.workspace_id)
         if s.plan is not None:
             slug = (s.plan.slug or "").lower()
             slug_counts[slug] = slug_counts.get(slug, 0) + 1
-            if Decimal(s.plan.monthly_price) > 0:
+            if Decimal(s.plan.monthly_price) > 0 and s.id not in comp_sub_ids:
                 mrr_dec += Decimal(s.plan.monthly_price)
+                paid_active_count += 1
 
     # Workspaces without an active paid/explicit sub are treated as Free tier users
     unsubscribed_ws_count = max(0, total_workspaces - len(active_ws_ids))
@@ -899,6 +912,8 @@ def get_business_overview(
             "total_workspaces": total_workspaces,
             "total_connected_pages": total_connected_pages,
             "active_subscriptions": active_sub_count,
+            "paid_active_subscriptions": paid_active_count,
+            "complimentary_subscriptions": len(comp_sub_ids),
             "free_plan_users": free_plan_users,
             "pro_subscribers": slug_counts.get("pro", 0),
             "ultra_subscribers": slug_counts.get("ultra", 0),
@@ -1037,14 +1052,20 @@ def list_admin_billing_customers(
         .where(User.role != "super_admin")
     )
     if search and search.strip():
-        term = f"%{search.strip()}%"
-        stmt = stmt.join(Workspace, Workspace.id == User.workspace_id).where(
-            or_(
-                User.email.ilike(term),
-                User.full_name.ilike(term),
-                Workspace.name.ilike(term),
-            )
-        )
+        raw_q = search.strip()
+        term = f"%{raw_q}%"
+        clauses = [
+            User.email.ilike(term),
+            User.full_name.ilike(term),
+            Workspace.name.ilike(term),
+        ]
+        try:
+            parsed_uuid = uuid.UUID(raw_q)
+            clauses.append(User.id == parsed_uuid)
+            clauses.append(Workspace.id == parsed_uuid)
+        except ValueError:
+            pass
+        stmt = stmt.join(Workspace, Workspace.id == User.workspace_id).where(or_(*clauses))
     if account_status and account_status != "all":
         stmt = stmt.where(User.status == account_status.strip().lower())
 
@@ -1052,6 +1073,7 @@ def list_admin_billing_customers(
     ws_ids = {u.workspace_id for u in users}
 
     subs_by_ws: dict[uuid.UUID, WorkspaceSubscription] = {}
+    comp_ids: set[uuid.UUID] = set()
     usage_by_ws: dict[uuid.UUID, dict[str, int]] = {}
     if ws_ids:
         active_subs = list(
@@ -1066,6 +1088,7 @@ def list_admin_billing_customers(
         )
         for s in active_subs:
             subs_by_ws[s.workspace_id] = s
+        comp_ids = get_complimentary_subscription_ids(db, [s.id for s in active_subs])
         usage_by_ws = _build_workspace_usage_snapshots(db, ws_ids, subs_by_ws)
 
     items: list[dict[str, Any]] = []
@@ -1075,6 +1098,8 @@ def list_admin_billing_customers(
         plan_name = sub.plan.name if sub and sub.plan else "Free"
         if plan and plan != "all" and plan_slug != plan.strip().lower():
             continue
+        is_comp = bool(sub is not None and sub.id in comp_ids)
+        grant_type = get_subscription_grant_type(sub, complimentary_ids=comp_ids)
         snap = usage_by_ws.get(
             u.workspace_id,
             {
@@ -1096,10 +1121,14 @@ def list_admin_billing_customers(
                 "account_status": u.status,
                 "plan_slug": plan_slug,
                 "plan_name": plan_name,
+                "active_subscription_id": str(sub.id) if sub else None,
+                "is_complimentary": is_comp,
+                "grant_type": grant_type,
                 "subscription_status": sub.status if sub else "free_fallback",
                 "subscription_expires_at": (
                     ensure_utc(sub.expires_at).isoformat() if sub and sub.expires_at else None
                 ),
+                "subscription_no_expiry": bool(sub is not None and sub.expires_at is None),
                 "comments_used": snap["comments_used"],
                 "messenger_used": snap["messenger_used"],
                 "scheduled_posts_used": snap["scheduled_posts_used"],
@@ -1174,6 +1203,7 @@ def list_admin_workspace_subscriptions(
             row_subs_by_ws[act.workspace_id] = act
     usage_by_ws = _build_workspace_usage_snapshots(db, row_ws_ids, row_subs_by_ws)
     suspended_sub_ids = _get_suspended_subscription_ids(db)
+    comp_sub_ids = get_complimentary_subscription_ids(db, [s.id for s in rows])
 
     return {
         "items": [
@@ -1185,6 +1215,8 @@ def list_admin_workspace_subscriptions(
                 "plan_slug": s.plan.slug if s.plan else None,
                 "plan_name": s.plan.name if s.plan else None,
                 "status": s.status,
+                "is_complimentary": s.id in comp_sub_ids,
+                "grant_type": get_subscription_grant_type(s, complimentary_ids=comp_sub_ids),
                 "is_suspended": s.id in suspended_sub_ids,
                 "billing_cycle": s.billing_cycle,
                 "starts_at": ensure_utc(s.starts_at).isoformat() if s.starts_at else None,
@@ -1262,6 +1294,7 @@ def manage_workspace_subscription(
     action = payload.action.strip().lower()
     effective_mode = (payload.effective_mode or "immediate").strip().lower()
     reason = payload.reason.strip()
+    internal_note = payload.internal_note.strip() if payload.internal_note and payload.internal_note.strip() else None
     now = datetime.now(timezone.utc)
 
     if action not in SUPPORTED_MANAGE_ACTIONS:
@@ -1276,6 +1309,16 @@ def manage_workspace_subscription(
         )
     if not reason:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A reason is required.")
+    if payload.no_expiry and action != "activate_complimentary":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="no_expiry is only supported for activate_complimentary.",
+        )
+    if payload.no_expiry and payload.custom_expires_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot specify both no_expiry and custom_expires_at.",
+        )
 
     ws = db.scalar(select(Workspace).where(Workspace.id == payload.workspace_id))
     if ws is None:
@@ -1297,8 +1340,22 @@ def manage_workspace_subscription(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found.")
 
         is_complimentary = action == "activate_complimentary"
+        if is_complimentary and is_free_plan(plan):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Complimentary grants are only available for paid plans (Pro, Ultra, Business).",
+            )
+        previous_was_paid = False
+        previous_was_complimentary = False
+        if active is not None:
+            previous_was_complimentary = is_complimentary_subscription(db, active)
+            previous_was_paid = bool(
+                not previous_was_complimentary
+                and active.plan is not None
+                and not is_free_plan(active.plan)
+            )
         event_type_map = {
-            "activate_complimentary": "admin_complimentary_activation",
+            "activate_complimentary": COMPLIMENTARY_EVENT_TYPE,
             "assign_plan": "admin_plan_assigned",
             "upgrade": "admin_plan_upgraded",
             "downgrade": "admin_plan_downgraded",
@@ -1319,12 +1376,16 @@ def manage_workspace_subscription(
 
         if schedule_next_cycle:
             sub_starts_at = ensure_utc(active.expires_at)
-            sub_expires_at = (
-                ensure_utc(payload.custom_expires_at)
-                if payload.custom_expires_at is not None
-                else add_calendar_months(sub_starts_at, months)
+            sub_expires_at: Optional[datetime] = (
+                None
+                if payload.no_expiry
+                else (
+                    ensure_utc(payload.custom_expires_at)
+                    if payload.custom_expires_at is not None
+                    else add_calendar_months(sub_starts_at, months)
+                )
             )
-            if sub_expires_at <= sub_starts_at:
+            if sub_expires_at is not None and sub_expires_at <= sub_starts_at:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="custom_expires_at must be after the scheduled start date.",
@@ -1338,11 +1399,15 @@ def manage_workspace_subscription(
                 db.flush()
             sub_starts_at = ensure_utc(payload.starts_at) if payload.starts_at is not None else now
             sub_expires_at = (
-                ensure_utc(payload.custom_expires_at)
-                if payload.custom_expires_at is not None
-                else add_calendar_months(sub_starts_at, months)
+                None
+                if payload.no_expiry
+                else (
+                    ensure_utc(payload.custom_expires_at)
+                    if payload.custom_expires_at is not None
+                    else add_calendar_months(sub_starts_at, months)
+                )
             )
-            if sub_expires_at <= sub_starts_at:
+            if sub_expires_at is not None and sub_expires_at <= sub_starts_at:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="custom_expires_at must be after starts_at.",
@@ -1363,14 +1428,22 @@ def manage_workspace_subscription(
         meta: dict[str, Any] = {
             "reason": reason,
             "previous_plan": prev_plan,
+            "previous_subscription_id": str(active.id) if active else None,
+            "previous_was_paid": previous_was_paid,
+            "previous_was_complimentary": previous_was_complimentary,
             "new_plan": plan.slug,
-            "duration_months": months,
+            "duration_months": None if payload.no_expiry else (None if payload.custom_expires_at else months),
+            "no_expiry": bool(payload.no_expiry),
             "effective_mode": "next_cycle" if schedule_next_cycle else "immediate",
             "starts_at": sub_starts_at.isoformat(),
-            "expires_at": sub_expires_at.isoformat(),
+            "expires_at": sub_expires_at.isoformat() if sub_expires_at else None,
         }
+        if internal_note:
+            meta["internal_note"] = internal_note
         if is_complimentary:
             meta["complimentary"] = True
+            meta["grant_type"] = "complimentary"
+            meta["payment_amount"] = 0
         record_subscription_event(
             db,
             workspace_id=ws.id,
@@ -1392,11 +1465,63 @@ def manage_workspace_subscription(
         db.commit()
         db.refresh(new_sub)
         new_sub.plan = plan
+        serialized_new = _serialize_admin_subscription(new_sub)
+        if is_complimentary:
+            serialized_new["is_complimentary"] = True
+            serialized_new["grant_type"] = "complimentary"
+            serialized_new["payment_amount"] = 0
+            serialized_new["no_expiry"] = bool(payload.no_expiry)
         return {
             "status": resp_status,
             "effective_mode": meta["effective_mode"],
-            "subscription": _serialize_admin_subscription(new_sub),
+            "subscription": serialized_new,
         }
+
+    if action == "revoke_complimentary":
+        if active is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No active subscription found to revoke.",
+            )
+        if not is_complimentary_subscription(db, active):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Only complimentary subscriptions can be revoked here. Paid subscriptions are protected.",
+            )
+        active.status = "cancelled"
+        active.cancelled_at = now
+        meta = {
+            "reason": reason,
+            "plan": prev_plan,
+            "complimentary": True,
+            "grant_type": "complimentary",
+            "revoked_at": now.isoformat(),
+        }
+        if internal_note:
+            meta["internal_note"] = internal_note
+        record_subscription_event(
+            db,
+            workspace_id=ws.id,
+            subscription_id=active.id,
+            event_type=COMPLIMENTARY_REVOKED_EVENT_TYPE,
+            previous_status=prev_status,
+            new_status="cancelled",
+            actor_id=admin_user.id,
+            metadata=meta,
+        )
+        record_audit_log(
+            db,
+            admin_user_id=admin_user.id,
+            action_type="admin_revoke_complimentary_subscription",
+            target_type="workspace_subscription",
+            target_id=str(active.id),
+            metadata={"workspace_id": str(ws.id), **meta},
+        )
+        db.commit()
+        serialized_revoked = _serialize_admin_subscription(active)
+        serialized_revoked["is_complimentary"] = True
+        serialized_revoked["grant_type"] = "complimentary"
+        return {"status": "revoked", "subscription": serialized_revoked}
 
     if action == "extend":
         if active is None:
@@ -1404,19 +1529,29 @@ def manage_workspace_subscription(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No active subscription found to extend.",
             )
+        if active.expires_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A subscription with no expiry cannot be extended.",
+            )
         base_end = (
             ensure_utc(active.expires_at)
-            if active.expires_at and ensure_utc(active.expires_at) > now
+            if ensure_utc(active.expires_at) > now
             else now
         )
         new_end = add_calendar_months(base_end, months)
         active.expires_at = new_end
+        is_comp_active = is_complimentary_subscription(db, active)
         meta = {
             "reason": reason,
             "plan": prev_plan,
             "duration_months": months,
             "new_expires_at": new_end.isoformat(),
         }
+        if internal_note:
+            meta["internal_note"] = internal_note
+        if is_comp_active:
+            meta["complimentary"] = True
         record_subscription_event(
             db,
             workspace_id=ws.id,
@@ -1683,3 +1818,328 @@ def get_admin_invoice(
     except InvoiceNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.message) from exc
     return _serialize_admin_invoice(inv)
+
+
+# =====================================================================
+# MAIN ADMIN COMPLIMENTARY PLANS (ZERO-PAYMENT GRANTS)
+# =====================================================================
+
+
+def _pick_primary_workspace_customer(users: list[User]) -> Optional[User]:
+    if not users:
+        return None
+    for u in users:
+        if u.role == "customer_admin":
+            return u
+    return users[0]
+
+
+def _load_complimentary_context(
+    db: Session,
+    comp_subs: list[WorkspaceSubscription],
+) -> tuple[
+    dict[uuid.UUID, SubscriptionEvent],
+    dict[uuid.UUID, SubscriptionEvent],
+    dict[uuid.UUID, User],
+    dict[uuid.UUID, Optional[User]],
+]:
+    """Batch-load grant events, revoke events, actors, and primary workspace customers."""
+    if not comp_subs:
+        return {}, {}, {}, {}
+
+    sub_ids = [s.id for s in comp_subs]
+    ws_ids = {s.workspace_id for s in comp_subs}
+
+    events = list(
+        db.scalars(
+            select(SubscriptionEvent)
+            .where(
+                SubscriptionEvent.subscription_id.in_(sub_ids),
+                SubscriptionEvent.event_type.in_(
+                    (COMPLIMENTARY_EVENT_TYPE, COMPLIMENTARY_REVOKED_EVENT_TYPE)
+                ),
+            )
+            .order_by(SubscriptionEvent.created_at.asc())
+        ).all()
+    )
+    grant_event_by_sub: dict[uuid.UUID, SubscriptionEvent] = {}
+    revoke_event_by_sub: dict[uuid.UUID, SubscriptionEvent] = {}
+    actor_ids: set[uuid.UUID] = set()
+    for ev in events:
+        if ev.subscription_id is None:
+            continue
+        if ev.event_type == COMPLIMENTARY_EVENT_TYPE and ev.subscription_id not in grant_event_by_sub:
+            grant_event_by_sub[ev.subscription_id] = ev
+        elif ev.event_type == COMPLIMENTARY_REVOKED_EVENT_TYPE:
+            revoke_event_by_sub[ev.subscription_id] = ev
+        if ev.actor_id is not None:
+            actor_ids.add(ev.actor_id)
+
+    actors_by_id: dict[uuid.UUID, User] = {}
+    if actor_ids:
+        for actor in db.scalars(select(User).where(User.id.in_(actor_ids))).all():
+            actors_by_id[actor.id] = actor
+
+    ws_users = list(
+        db.scalars(
+            select(User)
+            .where(User.workspace_id.in_(ws_ids))
+            .order_by(User.created_at.asc())
+        ).all()
+    )
+    users_by_ws: dict[uuid.UUID, list[User]] = {}
+    for u in ws_users:
+        users_by_ws.setdefault(u.workspace_id, []).append(u)
+    primary_customer_by_ws = {
+        ws_id: _pick_primary_workspace_customer(u_list)
+        for ws_id, u_list in users_by_ws.items()
+    }
+    return grant_event_by_sub, revoke_event_by_sub, actors_by_id, primary_customer_by_ws
+
+
+def _serialize_complimentary_grant(
+    sub: WorkspaceSubscription,
+    *,
+    grant_event: Optional[SubscriptionEvent],
+    revoke_event: Optional[SubscriptionEvent],
+    actors_by_id: dict[uuid.UUID, User],
+    customer: Optional[User],
+    include_plan_details: bool = False,
+) -> dict[str, Any]:
+    grant_meta = dict(grant_event.event_metadata or {}) if grant_event else {}
+    revoke_meta = dict(revoke_event.event_metadata or {}) if revoke_event else {}
+    grant_actor = actors_by_id.get(grant_event.actor_id) if grant_event and grant_event.actor_id else None
+    revoke_actor = actors_by_id.get(revoke_event.actor_id) if revoke_event and revoke_event.actor_id else None
+
+    display_status = "revoked" if (sub.status == "cancelled" and revoke_event is not None) else sub.status
+    data: dict[str, Any] = {
+        "id": str(sub.id),
+        "workspace_id": str(sub.workspace_id),
+        "workspace_name": sub.workspace.name if sub.workspace else None,
+        "customer_id": str(customer.id) if customer else None,
+        "customer_email": customer.email if customer else None,
+        "customer_name": customer.full_name if customer else None,
+        "plan_id": str(sub.plan_id),
+        "plan_slug": sub.plan.slug if sub.plan else None,
+        "plan_name": sub.plan.name if sub.plan else None,
+        "plan_monthly_price": _format_money(sub.plan.monthly_price) if sub.plan else 0,
+        "granted_by_id": str(grant_actor.id) if grant_actor else None,
+        "granted_by_email": grant_actor.email if grant_actor else None,
+        "granted_by_name": grant_actor.full_name if grant_actor else None,
+        "starts_at": ensure_utc(sub.starts_at).isoformat() if sub.starts_at else None,
+        "expires_at": ensure_utc(sub.expires_at).isoformat() if sub.expires_at else None,
+        "no_expiry": sub.expires_at is None,
+        "cancelled_at": ensure_utc(sub.cancelled_at).isoformat() if sub.cancelled_at else None,
+        "remaining_days": calculate_remaining_days(sub.expires_at) if sub.status == "active" else 0,
+        "status": display_status,
+        "raw_status": sub.status,
+        "reason": grant_meta.get("reason") or "",
+        "internal_note": grant_meta.get("internal_note"),
+        "duration_months": grant_meta.get("duration_months"),
+        "previous_plan": grant_meta.get("previous_plan"),
+        "previous_was_paid": bool(grant_meta.get("previous_was_paid", False)),
+        "revoke_reason": revoke_meta.get("reason") if revoke_event else None,
+        "revoked_by_email": revoke_actor.email if revoke_actor else None,
+        "payment_amount": 0,
+        "grant_type": "complimentary",
+        "is_complimentary": True,
+        "created_at": ensure_utc(sub.created_at).isoformat(),
+    }
+    if include_plan_details and sub.plan is not None:
+        data["plan_limits"] = dict(sub.plan.limits or {})
+        data["plan_features"] = dict(sub.plan.features or {})
+    return data
+
+
+@router.get("/complimentary/summary")
+def get_complimentary_summary(
+    admin_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Summary KPIs for complimentary plans (strictly separated from paid subscriptions)."""
+    _ = admin_user
+    now = datetime.now(timezone.utc)
+    expire_due_subscriptions(db, now=now, commit=True)
+
+    comp_ids = get_complimentary_subscription_ids(db)
+    comp_subs: list[WorkspaceSubscription] = []
+    if comp_ids:
+        comp_subs = list(
+            db.scalars(
+                select(WorkspaceSubscription)
+                .options(joinedload(WorkspaceSubscription.plan))
+                .where(WorkspaceSubscription.id.in_(comp_ids))
+            ).all()
+        )
+
+    revoked_ids = get_revoked_complimentary_ids(db, comp_ids)
+    expiring_cutoff = now + timedelta(days=7)
+
+    active_comp = [s for s in comp_subs if s.status == "active"]
+    expiring_soon = sum(
+        1
+        for s in active_comp
+        if s.expires_at is not None and ensure_utc(s.expires_at) <= expiring_cutoff
+    )
+    no_expiry_active = sum(1 for s in active_comp if s.expires_at is None)
+    expired_comp = sum(1 for s in comp_subs if s.status == "expired")
+    revoked_comp = sum(1 for s in comp_subs if s.status == "cancelled" and s.id in revoked_ids)
+    distinct_customers = len({s.workspace_id for s in comp_subs})
+
+    # Active non-complimentary paid-tier subscriptions for contrast
+    active_all = list(
+        db.scalars(
+            select(WorkspaceSubscription)
+            .options(joinedload(WorkspaceSubscription.plan))
+            .where(WorkspaceSubscription.status == "active")
+        ).all()
+    )
+    active_paid_count = sum(
+        1
+        for s in active_all
+        if s.id not in comp_ids and s.plan is not None and not is_free_plan(s.plan)
+    )
+
+    return {
+        "total_complimentary": len(comp_subs),
+        "active_complimentary": len(active_comp),
+        "expiring_soon": expiring_soon,
+        "no_expiry_active": no_expiry_active,
+        "expired_complimentary": expired_comp,
+        "revoked_complimentary": revoked_comp,
+        "total_customers": distinct_customers,
+        "active_paid_subscriptions": active_paid_count,
+    }
+
+
+@router.get("/complimentary")
+def list_complimentary_grants(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    plan: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=128),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    admin_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List complimentary grant history with search, status, and plan filters."""
+    _ = admin_user
+    now = datetime.now(timezone.utc)
+    expire_due_subscriptions(db, now=now, commit=True)
+
+    comp_ids = get_complimentary_subscription_ids(db)
+    if not comp_ids:
+        return {"items": [], "total": 0, "page": page, "page_size": page_size}
+
+    stmt = (
+        select(WorkspaceSubscription)
+        .options(joinedload(WorkspaceSubscription.workspace), joinedload(WorkspaceSubscription.plan))
+        .where(WorkspaceSubscription.id.in_(comp_ids))
+        .order_by(WorkspaceSubscription.created_at.desc())
+    )
+    comp_subs = list(db.scalars(stmt).all())
+    grant_by_sub, revoke_by_sub, actors_by_id, customer_by_ws = _load_complimentary_context(
+        db, comp_subs
+    )
+
+    norm_status = (status_filter or "").strip().lower()
+    norm_plan = (plan or "").strip().lower()
+    raw_q = (search or "").strip().lower()
+
+    items: list[dict[str, Any]] = []
+    for sub in comp_subs:
+        row = _serialize_complimentary_grant(
+            sub,
+            grant_event=grant_by_sub.get(sub.id),
+            revoke_event=revoke_by_sub.get(sub.id),
+            actors_by_id=actors_by_id,
+            customer=customer_by_ws.get(sub.workspace_id),
+        )
+        if norm_status and norm_status != "all" and row["status"] != norm_status:
+            continue
+        if norm_plan and norm_plan != "all" and (row["plan_slug"] or "").lower() != norm_plan:
+            continue
+        if raw_q:
+            haystack = " ".join(
+                str(v or "").lower()
+                for v in (
+                    row["customer_email"],
+                    row["customer_name"],
+                    row["customer_id"],
+                    row["workspace_name"],
+                    row["workspace_id"],
+                    row["reason"],
+                    row["plan_name"],
+                    row["granted_by_email"],
+                )
+            )
+            if raw_q not in haystack:
+                continue
+        items.append(row)
+
+    total = len(items)
+    start = (page - 1) * page_size
+    return {
+        "items": items[start : start + page_size],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.get("/complimentary/{subscription_id}")
+def get_complimentary_grant_detail(
+    subscription_id: uuid.UUID,
+    admin_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return full details and lifecycle timeline for one complimentary grant."""
+    _ = admin_user
+    sub = db.scalar(
+        select(WorkspaceSubscription)
+        .options(joinedload(WorkspaceSubscription.workspace), joinedload(WorkspaceSubscription.plan))
+        .where(WorkspaceSubscription.id == subscription_id)
+    )
+    if sub is None or not is_complimentary_subscription(db, sub):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Complimentary subscription not found.",
+        )
+
+    grant_by_sub, revoke_by_sub, actors_by_id, customer_by_ws = _load_complimentary_context(
+        db, [sub]
+    )
+    detail = _serialize_complimentary_grant(
+        sub,
+        grant_event=grant_by_sub.get(sub.id),
+        revoke_event=revoke_by_sub.get(sub.id),
+        actors_by_id=actors_by_id,
+        customer=customer_by_ws.get(sub.workspace_id),
+        include_plan_details=True,
+    )
+
+    timeline = list(
+        db.scalars(
+            select(SubscriptionEvent)
+            .where(SubscriptionEvent.subscription_id == sub.id)
+            .order_by(SubscriptionEvent.created_at.desc())
+        ).all()
+    )
+    extra_actor_ids = {ev.actor_id for ev in timeline if ev.actor_id and ev.actor_id not in actors_by_id}
+    if extra_actor_ids:
+        for actor in db.scalars(select(User).where(User.id.in_(extra_actor_ids))).all():
+            actors_by_id[actor.id] = actor
+
+    detail["events"] = [
+        {
+            "id": str(ev.id),
+            "event_type": ev.event_type,
+            "previous_status": ev.previous_status,
+            "new_status": ev.new_status,
+            "actor_email": actors_by_id[ev.actor_id].email if ev.actor_id in actors_by_id else None,
+            "metadata": dict(ev.event_metadata or {}),
+            "created_at": ensure_utc(ev.created_at).isoformat(),
+        }
+        for ev in timeline
+    ]
+    return detail

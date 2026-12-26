@@ -33,10 +33,13 @@ from app.services.subscription_service import (
     PlanNotFoundError,
     calculate_remaining_days,
     ensure_utc,
+    get_complimentary_subscription_ids,
     get_current_subscription,
     get_public_plan_by_id,
     get_public_plans,
+    get_subscription_grant_type,
     get_subscription_history,
+    is_complimentary_subscription,
     is_free_plan,
     select_subscription_plan,
 )
@@ -82,7 +85,11 @@ def _serialize_plan(plan: SubscriptionPlan) -> dict[str, Any]:
     }
 
 
-def _serialize_subscription(sub: Optional[WorkspaceSubscription]) -> Optional[dict[str, Any]]:
+def _serialize_subscription(
+    sub: Optional[WorkspaceSubscription],
+    *,
+    is_complimentary: bool = False,
+) -> Optional[dict[str, Any]]:
     if sub is None:
         return None
     starts_at = ensure_utc(sub.starts_at).isoformat() if sub.starts_at else None
@@ -91,12 +98,26 @@ def _serialize_subscription(sub: Optional[WorkspaceSubscription]) -> Optional[di
     remaining_days = (
         calculate_remaining_days(sub.expires_at) if sub.status == "active" else 0
     )
+    grant_type = get_subscription_grant_type(
+        sub,
+        complimentary_ids={sub.id} if is_complimentary else set(),
+    )
+    if grant_type in ("complimentary", "free"):
+        payment_amount: int | float | None = 0
+    elif sub.plan is not None:
+        payment_amount = _format_money(sub.plan.monthly_price)
+    else:
+        payment_amount = None
     return {
         "id": str(sub.id),
         "plan_id": str(sub.plan_id),
         "plan": _serialize_plan(sub.plan) if sub.plan is not None else None,
         "status": sub.status,
         "billing_cycle": sub.billing_cycle,
+        "is_complimentary": is_complimentary,
+        "grant_type": grant_type,
+        "payment_amount": payment_amount,
+        "no_expiry": sub.expires_at is None,
         "starts_at": starts_at,
         "expires_at": expires_at,
         "cancelled_at": cancelled_at,
@@ -144,6 +165,10 @@ def get_workspace_subscription(
             "has_subscription": False,
             "status": "none",
             "billing_cycle": "monthly",
+            "is_complimentary": False,
+            "grant_type": "none",
+            "payment_amount": None,
+            "no_expiry": False,
             "starts_at": None,
             "expires_at": None,
             "remaining_days": None,
@@ -151,11 +176,16 @@ def get_workspace_subscription(
             "subscription": None,
         }
 
-    serialized = _serialize_subscription(sub)
+    is_comp = is_complimentary_subscription(db, sub)
+    serialized = _serialize_subscription(sub, is_complimentary=is_comp)
     return {
         "has_subscription": True,
         "status": sub.status,
         "billing_cycle": sub.billing_cycle,
+        "is_complimentary": serialized["is_complimentary"],
+        "grant_type": serialized["grant_type"],
+        "payment_amount": serialized["payment_amount"],
+        "no_expiry": serialized["no_expiry"],
         "starts_at": serialized["starts_at"],
         "expires_at": serialized["expires_at"],
         "remaining_days": serialized["remaining_days"],
@@ -217,8 +247,12 @@ def list_subscription_history(
         limit=page_size,
         offset=offset,
     )
+    comp_ids = get_complimentary_subscription_ids(db, [r.id for r in rows])
     return {
-        "items": [_serialize_subscription(r) for r in rows],
+        "items": [
+            _serialize_subscription(r, is_complimentary=(r.id in comp_ids))
+            for r in rows
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,

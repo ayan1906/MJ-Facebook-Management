@@ -7,6 +7,7 @@ import {
   Check,
   Clock,
   CreditCard,
+  Gift,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react'
@@ -305,23 +306,40 @@ export default function BillingPage() {
                   <span className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
                     Current Subscription
                   </span>
-                  <StatusBadge
-                    status={statusBadgeType(subData?.status)}
-                    label={
-                      subData?.has_subscription
-                        ? subData.status
-                        : activePlan?.slug === 'free'
-                          ? 'Free tier'
-                          : 'No active plan'
-                    }
-                  />
+                  <div className="flex items-center gap-1.5">
+                    {subData?.is_complimentary && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <Gift className="h-3 w-3" aria-hidden="true" />
+                        <span>Complimentary Plan</span>
+                      </span>
+                    )}
+                    <StatusBadge
+                      status={statusBadgeType(subData?.status)}
+                      label={
+                        subData?.has_subscription
+                          ? subData.status
+                          : activePlan?.slug === 'free'
+                            ? 'Free tier'
+                            : 'No active plan'
+                      }
+                    />
+                  </div>
                 </div>
                 <div>
                   <h2 className="text-2xl font-semibold tabular-nums" style={{ color: 'var(--text-primary)' }}>
                     {activePlan?.name || 'Free'}
                   </h2>
                   <p className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                    {formatBdt(activePlan?.monthly_price ?? 0)} / month · Billing cycle: Monthly (BDT)
+                    {subData?.is_complimentary
+                      ? `${formatBdt(0)} · Complimentary Plan (No payment required)`
+                      : `${formatBdt(activePlan?.monthly_price ?? 0)} / month · Billing cycle: Monthly (BDT)`}
                   </p>
                 </div>
                 <div className="mj-surface-subtle grid grid-cols-3 gap-2 rounded-lg p-3 text-xs">
@@ -334,18 +352,39 @@ export default function BillingPage() {
                   <div>
                     <p style={{ color: 'var(--text-muted)' }}>Expiry Date</p>
                     <p className="mt-0.5 font-medium" style={{ color: 'var(--text-primary)' }}>
-                      {formatDate(subData?.expires_at)}
+                      {subData?.has_subscription && !subData?.expires_at
+                        ? 'No expiry'
+                        : formatDate(subData?.expires_at)}
                     </p>
                   </div>
                   <div>
                     <p style={{ color: 'var(--text-muted)' }}>Remaining</p>
                     <p className="mt-0.5 font-medium" style={{ color: 'var(--text-primary)' }}>
-                      {subData?.remaining_days !== null && subData?.remaining_days !== undefined
-                        ? `${subData.remaining_days} day(s)`
-                        : '—'}
+                      {subData?.has_subscription && !subData?.expires_at
+                        ? 'No expiry'
+                        : subData?.remaining_days !== null && subData?.remaining_days !== undefined
+                          ? `${subData.remaining_days} day(s)`
+                          : '—'}
                     </p>
                   </div>
                 </div>
+                {subData?.is_complimentary && activePlan && (
+                  <div className="mj-surface-subtle rounded-lg p-3 text-xs space-y-2">
+                    <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      Included Features &amp; Limits
+                    </p>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      <span>{formatLimit(activePlan.limits?.pages)} Connected Pages</span>
+                      <span>{formatLimit(activePlan.limits?.comments_per_day)} Comments / day</span>
+                      <span>{formatLimit(activePlan.limits?.messenger_per_day)} Messenger / day</span>
+                      <span>{formatLimit(activePlan.limits?.team_members)} Team members</span>
+                      <span>{formatLimit(activePlan.limits?.scheduled_posts_per_month)} Scheduled posts / mo</span>
+                      <span>{formatLimit(activePlan.limits?.automation_rules)} Automation rules</span>
+                      <span>{formatLimit(activePlan.limits?.reply_history_days)} days reply history</span>
+                      {activePlan.features?.ai_reply_byok && <span>AI Reply (BYOK)</span>}
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <a
@@ -355,7 +394,7 @@ export default function BillingPage() {
                   <span>Upgrade / Change Plan</span>
                   <ArrowRight className="h-3.5 w-3.5" />
                 </a>
-                {renewal?.eligible_for_renewal && renewal?.current_plan && (
+                {!subData?.is_complimentary && renewal?.eligible_for_renewal && renewal?.current_plan && (
                   <button
                     type="button"
                     disabled={renewal.has_pending_renewal_payment}
@@ -723,6 +762,7 @@ export default function BillingPage() {
                   <thead>
                     <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
                       <th className="py-2 pr-3 font-medium">Plan</th>
+                      <th className="py-2 pr-3 font-medium">Type</th>
                       <th className="py-2 pr-3 font-medium">Status</th>
                       <th className="py-2 pr-3 font-medium">Cycle</th>
                       <th className="py-2 pr-3 font-medium">Start</th>
@@ -736,6 +776,25 @@ export default function BillingPage() {
                           {s.plan?.name || '—'}
                         </td>
                         <td className="py-2.5 pr-3">
+                          {s.is_complimentary ? (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                              style={{
+                                backgroundColor: 'var(--bg-subtle)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              <Gift className="h-3 w-3" aria-hidden="true" />
+                              Complimentary
+                            </span>
+                          ) : (
+                            <span className="capitalize" style={{ color: 'var(--text-secondary)' }}>
+                              {s.grant_type || 'paid'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 pr-3">
                           <StatusBadge status={statusBadgeType(s.status)} label={s.status} />
                         </td>
                         <td className="py-2.5 pr-3 capitalize" style={{ color: 'var(--text-secondary)' }}>
@@ -745,7 +804,7 @@ export default function BillingPage() {
                           {formatDate(s.starts_at)}
                         </td>
                         <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
-                          {formatDate(s.expires_at)}
+                          {s.expires_at ? formatDate(s.expires_at) : 'No expiry'}
                         </td>
                       </tr>
                     ))}
