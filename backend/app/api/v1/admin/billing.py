@@ -545,6 +545,47 @@ def _build_workspace_usage_snapshots(
     }
 
 
+ALLOWED_PLAN_LIMIT_KEYS = (
+    "pages",
+    "comments_per_day",
+    "messenger_per_day",
+    "team_members",
+    "scheduled_posts_per_month",
+    "automation_rules",
+    "reply_history_days",
+)
+
+
+class AdminUpdateBillingPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    monthly_price: Optional[Decimal] = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    is_active: Optional[bool] = None
+    is_public: Optional[bool] = None
+    sort_order: Optional[int] = Field(default=None, ge=0, le=100)
+    limits: Optional[dict[str, Any]] = None
+    features: Optional[dict[str, Any]] = None
+
+
+def _serialize_admin_plan(plan: SubscriptionPlan, active_subscribers: int) -> dict[str, Any]:
+    return {
+        "id": str(plan.id),
+        "slug": plan.slug,
+        "name": plan.name,
+        "description": plan.description,
+        "monthly_price": _format_money(plan.monthly_price),
+        "currency": plan.currency,
+        "is_active": plan.is_active,
+        "is_public": plan.is_public,
+        "sort_order": plan.sort_order,
+        "limits": dict(plan.limits or {}),
+        "features": dict(plan.features or {}),
+        "active_subscribers": active_subscribers,
+    }
+
+
 @router.get("/plans")
 def list_admin_billing_plans(
     admin_user: User = Depends(require_super_admin),
@@ -565,24 +606,156 @@ def list_admin_billing_plans(
     return {
         "currency": "BDT",
         "billing_cycle": "monthly",
-        "items": [
-            {
-                "id": str(p.id),
-                "slug": p.slug,
-                "name": p.name,
-                "description": p.description,
-                "monthly_price": _format_money(p.monthly_price),
-                "currency": p.currency,
-                "is_active": p.is_active,
-                "is_public": p.is_public,
-                "sort_order": p.sort_order,
-                "limits": dict(p.limits or {}),
-                "features": dict(p.features or {}),
-                "active_subscribers": active_counts.get(p.id, 0),
-            }
-            for p in plans
-        ],
+        "items": [_serialize_admin_plan(p, active_counts.get(p.id, 0)) for p in plans],
     }
+
+
+@router.patch("/plans/{plan_id}")
+def update_admin_billing_plan(
+    plan_id: uuid.UUID,
+    payload: AdminUpdateBillingPlanRequest,
+    admin_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Update a live SubscriptionPlan (name, price, limits, features, visibility).
+
+    Changes take effect immediately for quota checks and customer Billing views
+    without modifying historical Invoice snapshots or past BillingPayment amounts.
+    """
+    plan = db.scalar(select(SubscriptionPlan).where(SubscriptionPlan.id == plan_id))
+    if plan is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Subscription plan not found.",
+        )
+
+    provided = set(payload.model_fields_set)
+    if not provided:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide at least one field to update.",
+        )
+
+    before_snapshot = {
+        "name": plan.name,
+        "description": plan.description,
+        "monthly_price": str(plan.monthly_price),
+        "is_active": plan.is_active,
+        "is_public": plan.is_public,
+        "sort_order": plan.sort_order,
+        "limits": dict(plan.limits or {}),
+        "features": dict(plan.features or {}),
+    }
+
+    is_free_slug = (plan.slug or "").lower() == "free"
+    if "monthly_price" in provided and payload.monthly_price is not None:
+        if is_free_slug and Decimal(payload.monthly_price) != Decimal("0.00"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The Free plan monthly price must remain ৳0.",
+            )
+        plan.monthly_price = Decimal(payload.monthly_price).quantize(Decimal("0.01"))
+
+    if "is_active" in provided and payload.is_active is not None:
+        if is_free_slug and not payload.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The Free fallback plan cannot be deactivated.",
+            )
+        plan.is_active = bool(payload.is_active)
+
+    if "is_public" in provided and payload.is_public is not None:
+        plan.is_public = bool(payload.is_public)
+
+    if "sort_order" in provided and payload.sort_order is not None:
+        plan.sort_order = int(payload.sort_order)
+
+    if "name" in provided and payload.name is not None:
+        cleaned_name = payload.name.strip()
+        if not cleaned_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Plan name cannot be empty.",
+            )
+        plan.name = cleaned_name
+
+    if "description" in provided:
+        plan.description = payload.description.strip() if payload.description and payload.description.strip() else None
+
+    if "limits" in provided and payload.limits is not None:
+        new_limits = dict(plan.limits or {})
+        for key, raw_val in payload.limits.items():
+            if key not in ALLOWED_PLAN_LIMIT_KEYS:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unsupported limit key: {key}.",
+                )
+            if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Limit '{key}' must be an integer (-1 for Unlimited, 0 for Not included).",
+                )
+            if raw_val < -1 or raw_val > 10_000_000:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Limit '{key}' must be between -1 and 10,000,000.",
+                )
+            new_limits[key] = raw_val
+        plan.limits = new_limits
+
+    if "features" in provided and payload.features is not None:
+        new_features = dict(plan.features or {})
+        for key, raw_val in payload.features.items():
+            cleaned_key = str(key).strip()
+            if not cleaned_key or len(cleaned_key) > 64:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid feature key: {key}.",
+                )
+            if not isinstance(raw_val, bool):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Feature '{cleaned_key}' must be a boolean (true or false).",
+                )
+            new_features[cleaned_key] = raw_val
+        plan.features = new_features
+
+    after_snapshot = {
+        "name": plan.name,
+        "description": plan.description,
+        "monthly_price": str(plan.monthly_price),
+        "is_active": plan.is_active,
+        "is_public": plan.is_public,
+        "sort_order": plan.sort_order,
+        "limits": dict(plan.limits or {}),
+        "features": dict(plan.features or {}),
+    }
+
+    record_audit_log(
+        db,
+        admin_user_id=admin_user.id,
+        action_type="admin_update_billing_plan",
+        target_type="subscription_plan",
+        target_id=str(plan.id),
+        metadata={
+            "plan_slug": plan.slug,
+            "before": before_snapshot,
+            "after": after_snapshot,
+        },
+    )
+    db.commit()
+    db.refresh(plan)
+
+    active_count = int(
+        db.scalar(
+            select(func.count(WorkspaceSubscription.id)).where(
+                WorkspaceSubscription.plan_id == plan.id,
+                WorkspaceSubscription.status == "active",
+            )
+        )
+        or 0
+    )
+    return _serialize_admin_plan(plan, active_count)
 
 
 @router.get("/business-overview")

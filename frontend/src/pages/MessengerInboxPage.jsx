@@ -115,6 +115,7 @@ export default function MessengerInboxPage() {
       }
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'alerts'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
     },
     onError: (err) => {
       setActionError(err?.response?.data?.detail || 'Failed to sync Messenger messages.')
@@ -130,6 +131,7 @@ export default function MessengerInboxPage() {
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversations'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'alerts'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
     },
     onError: (err) => {
       setActionError(err?.response?.data?.detail || 'Failed to send Messenger reply.')
@@ -143,6 +145,7 @@ export default function MessengerInboxPage() {
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversation', activeId] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'messenger-conversations'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'alerts'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
     },
     onError: (err) => {
       setActionError(err?.response?.data?.detail || 'Retry failed.')

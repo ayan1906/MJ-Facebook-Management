@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Check, RefreshCw, Search, Settings2 } from 'lucide-react'
+import { AlertTriangle, Check, Pencil, RefreshCw, Search, Settings2 } from 'lucide-react'
 import EmptyState from '../../components/EmptyState'
 import Modal from '../../components/Modal'
 import PageHeader from '../../components/PageHeader'
@@ -36,6 +36,25 @@ function methodLabel(code) {
   return code || '—'
 }
 
+const PLAN_LIMIT_FIELDS = [
+  { key: 'pages', label: 'Connected Pages' },
+  { key: 'comments_per_day', label: 'Comments / Day' },
+  { key: 'messenger_per_day', label: 'Messenger / Day' },
+  { key: 'team_members', label: 'Team Members' },
+  { key: 'scheduled_posts_per_month', label: 'Scheduled Posts / Month' },
+  { key: 'automation_rules', label: 'Automation Rules' },
+  { key: 'reply_history_days', label: 'Reply History Days' },
+]
+
+const PLAN_FEATURE_FIELDS = [
+  { key: 'comment_auto_reply', label: 'Comment Auto Reply' },
+  { key: 'messenger_auto_reply', label: 'Messenger Auto Reply' },
+  { key: 'ai_reply_byok', label: 'AI Reply (BYOK)' },
+  { key: 'lead_capture', label: 'Lead Capture' },
+  { key: 'priority_support', label: 'Priority Support' },
+  { key: 'unlimited_scheduled_posts', label: 'Unlimited Scheduled Posts' },
+]
+
 function statusBadgeType(status) {
   if (status === 'approved' || status === 'active') return 'connected'
   if (status === 'pending') return 'pending'
@@ -66,6 +85,11 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
   // Payment method edit state
   const [editingMethod, setEditingMethod] = useState(null)
   const [methodDraft, setMethodDraft] = useState({})
+
+  // Plan edit state
+  const [editingPlan, setEditingPlan] = useState(null)
+  const [planDraft, setPlanDraft] = useState(null)
+  const [planError, setPlanError] = useState('')
 
   const overviewQuery = useQuery({
     queryKey: ['admin', user?.id, 'business-overview'],
@@ -172,6 +196,47 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
     onError: (err) =>
       setErrorMsg(err?.response?.data?.detail || 'Failed to update payment method.'),
   })
+
+  const updatePlanMutation = useMutation({
+    mutationFn: ({ id, payload }) => adminApi.updateBillingPlan(id, payload),
+    onSuccess: (updated) => {
+      setErrorMsg('')
+      setPlanError('')
+      setNotice(
+        `${updated?.name || 'Plan'} updated. New limits and features apply immediately to all workspaces on this plan.`,
+      )
+      setEditingPlan(null)
+      setPlanDraft(null)
+      invalidateBilling()
+      queryClient.invalidateQueries({ queryKey: ['billing', 'plans'] })
+      queryClient.invalidateQueries({ predicate: (q) => q.queryKey.includes('billing-usage') })
+      queryClient.invalidateQueries({ predicate: (q) => q.queryKey.includes('billing-subscription') })
+    },
+    onError: (err) => {
+      setPlanError(err?.response?.data?.detail || 'Failed to update subscription plan.')
+    },
+  })
+
+  function openEditPlan(plan) {
+    setPlanError('')
+    setEditingPlan(plan)
+    setPlanDraft({
+      name: plan.name || '',
+      description: plan.description || '',
+      monthly_price: String(plan.monthly_price ?? 0),
+      sort_order: String(plan.sort_order ?? 0),
+      is_active: Boolean(plan.is_active),
+      is_public: Boolean(plan.is_public),
+      limits: PLAN_LIMIT_FIELDS.reduce((acc, f) => {
+        acc[f.key] = String(plan.limits?.[f.key] ?? 0)
+        return acc
+      }, {}),
+      features: PLAN_FEATURE_FIELDS.reduce((acc, f) => {
+        acc[f.key] = Boolean(plan.features?.[f.key])
+        return acc
+      }, {}),
+    })
+  }
 
   const ov = overviewQuery.data?.overview || {}
   const rev = overviewQuery.data?.revenue || {}
@@ -516,36 +581,80 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
       {tab === 'plans' && (
         <div className="space-y-3">
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            Read-only overview of the live SubscriptionPlan catalog (no plan price editing endpoint
-            exists for this new catalog yet).
+            Edit plan pricing, limits, and features. Saved changes apply immediately to customer
+            subscription views and quota enforcement without modifying historical invoices.
           </p>
           {plansQuery.isLoading && !plansQuery.data ? (
             <TableSkeleton rows={4} columns={4} />
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
               {plans.map((p) => (
-                <div key={p.id} className="mj-surface rounded-xl p-4 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      {p.name}
-                    </h3>
-                    <StatusBadge status={p.is_active ? 'connected' : 'disconnected'} label={`${p.active_subscribers} active`} />
+                <div
+                  key={p.id}
+                  className="mj-surface flex flex-col justify-between rounded-xl p-4 space-y-3 text-xs"
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {p.name}
+                      </h3>
+                      <StatusBadge
+                        status={p.is_active ? 'connected' : 'disconnected'}
+                        label={`${p.active_subscribers} active`}
+                      />
+                    </div>
+                    <p className="text-xl font-semibold tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                      {formatBdt(p.monthly_price)}
+                      <span className="text-xs font-normal" style={{ color: 'var(--text-muted)' }}>
+                        /month
+                      </span>
+                    </p>
+                    {p.description && (
+                      <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                        {p.description}
+                      </p>
+                    )}
+                    <ul className="space-y-1 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                      {PLAN_LIMIT_FIELDS.map((f) => (
+                        <li key={f.key} className="flex items-center justify-between gap-2">
+                          <span>{f.label}</span>
+                          <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                            {p.limits?.[f.key] === -1
+                              ? 'Unlimited'
+                              : p.limits?.[f.key] === 0
+                                ? 'Not included'
+                                : p.limits?.[f.key]}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                    <div
+                      className="flex flex-wrap gap-1 border-t pt-2"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      {PLAN_FEATURE_FIELDS.filter((f) => Boolean(p.features?.[f.key])).map((f) => (
+                        <span
+                          key={f.key}
+                          className="rounded border px-1.5 py-0.5 text-[10px]"
+                          style={{
+                            backgroundColor: 'var(--bg-subtle)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {f.label}
+                        </span>
+                      ))}
+                    </div>
                   </div>
-                  <p className="text-xl font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    {formatBdt(p.monthly_price)}
-                    <span className="text-xs font-normal" style={{ color: 'var(--text-muted)' }}>
-                      /month
-                    </span>
-                  </p>
-                  <ul className="space-y-1" style={{ color: 'var(--text-secondary)' }}>
-                    <li>Pages: {p.limits?.pages === -1 ? 'Unlimited' : p.limits?.pages}</li>
-                    <li>Comments/day: {p.limits?.comments_per_day === -1 ? 'Unlimited' : p.limits?.comments_per_day}</li>
-                    <li>Messenger/day: {p.limits?.messenger_per_day === -1 ? 'Unlimited' : p.limits?.messenger_per_day}</li>
-                    <li>Team members: {p.limits?.team_members === -1 ? 'Unlimited' : p.limits?.team_members}</li>
-                    <li>Scheduled posts/mo: {p.limits?.scheduled_posts_per_month === -1 ? 'Unlimited' : p.limits?.scheduled_posts_per_month}</li>
-                    <li>Automation rules: {p.limits?.automation_rules === -1 ? 'Unlimited' : p.limits?.automation_rules}</li>
-                    <li>History days: {p.limits?.reply_history_days}</li>
-                  </ul>
+                  <button
+                    type="button"
+                    onClick={() => openEditPlan(p)}
+                    className="mj-btn-secondary inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+                  >
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Edit Plan</span>
+                  </button>
                 </div>
               ))}
             </div>
@@ -719,6 +828,249 @@ export default function AdminBillingPage({ initialTab = 'payments', title = 'Adm
             <div><p style={{ color: 'var(--text-muted)' }}>Transaction ID</p><p className="font-mono text-[11px]">{invoiceDetailQuery.data.transaction_id || '—'}</p></div>
             <div className="col-span-2"><p style={{ color: 'var(--text-muted)' }}>Billing Period</p><p className="font-medium">{formatDate(invoiceDetailQuery.data.billing_period_start)} – {formatDate(invoiceDetailQuery.data.billing_period_end)}</p></div>
           </div>
+        )}
+      </Modal>
+
+      {/* Edit Subscription Plan Modal */}
+      <Modal
+        open={Boolean(editingPlan && planDraft)}
+        title={editingPlan ? `Edit ${editingPlan.name} Plan` : 'Edit Plan'}
+        subtitle="Use -1 for Unlimited and 0 for Not included. Changes apply in real time."
+        maxWidthClass="max-w-xl"
+        onClose={() => {
+          setEditingPlan(null)
+          setPlanDraft(null)
+          setPlanError('')
+        }}
+      >
+        {editingPlan && planDraft && (
+          <form
+            className="space-y-4 text-xs"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const parsedLimits = {}
+              for (const f of PLAN_LIMIT_FIELDS) {
+                const raw = String(planDraft.limits[f.key] ?? '').trim()
+                if (raw === '' || !/^-?\d+$/.test(raw)) {
+                  setPlanError(`${f.label} must be a whole integer (-1 for Unlimited, 0 for Not included).`)
+                  return
+                }
+                const num = Number.parseInt(raw, 10)
+                if (num < -1 || num > 10_000_000) {
+                  setPlanError(`${f.label} must be between -1 and 10,000,000.`)
+                  return
+                }
+                parsedLimits[f.key] = num
+              }
+              const parsedPrice = Number(planDraft.monthly_price)
+              if (Number.isNaN(parsedPrice) || parsedPrice < 0) {
+                setPlanError('Monthly price must be 0 or greater.')
+                return
+              }
+              const isFreeSlug = (editingPlan.slug || '').toLowerCase() === 'free'
+              if (isFreeSlug && parsedPrice !== 0) {
+                setPlanError('The Free plan monthly price must remain ৳0.')
+                return
+              }
+              setPlanError('')
+              updatePlanMutation.mutate({
+                id: editingPlan.id,
+                payload: {
+                  name: planDraft.name.trim(),
+                  description: planDraft.description.trim() || null,
+                  monthly_price: parsedPrice,
+                  sort_order: Number(planDraft.sort_order) || 0,
+                  is_active: isFreeSlug ? true : Boolean(planDraft.is_active),
+                  is_public: Boolean(planDraft.is_public),
+                  limits: parsedLimits,
+                  features: planDraft.features,
+                },
+              })
+            }}
+          >
+            {planError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border px-3 py-2"
+                style={{
+                  backgroundColor: 'var(--bg-offwhite)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-on-offwhite)',
+                }}
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{planError}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="edit-plan-name" className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  Plan Name
+                </label>
+                <input
+                  id="edit-plan-name"
+                  type="text"
+                  required
+                  maxLength={80}
+                  value={planDraft.name}
+                  onChange={(e) => setPlanDraft((d) => ({ ...d, name: e.target.value }))}
+                  className="mj-input w-full rounded-lg px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-plan-price" className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  Monthly Price (BDT)
+                </label>
+                <input
+                  id="edit-plan-price"
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  required
+                  disabled={(editingPlan.slug || '').toLowerCase() === 'free'}
+                  value={planDraft.monthly_price}
+                  onChange={(e) => setPlanDraft((d) => ({ ...d, monthly_price: e.target.value }))}
+                  className="mj-input w-full rounded-lg px-3 py-1.5 text-xs tabular-nums disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="edit-plan-desc" className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Description
+              </label>
+              <textarea
+                id="edit-plan-desc"
+                rows={2}
+                maxLength={1000}
+                value={planDraft.description}
+                onChange={(e) => setPlanDraft((d) => ({ ...d, description: e.target.value }))}
+                className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Usage Limits (-1 = Unlimited, 0 = Not included)
+              </p>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {PLAN_LIMIT_FIELDS.map((f) => (
+                  <div key={f.key}>
+                    <label
+                      htmlFor={`edit-plan-limit-${f.key}`}
+                      className="mb-1 block text-[11px]"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {f.label}
+                    </label>
+                    <input
+                      id={`edit-plan-limit-${f.key}`}
+                      type="number"
+                      min={-1}
+                      max={10000000}
+                      step={1}
+                      required
+                      value={planDraft.limits[f.key]}
+                      onChange={(e) =>
+                        setPlanDraft((d) => ({
+                          ...d,
+                          limits: { ...d.limits, [f.key]: e.target.value },
+                        }))
+                      }
+                      className="mj-input w-full rounded-lg px-3 py-1.5 text-xs tabular-nums"
+                    />
+                  </div>
+                ))}
+                <div>
+                  <label
+                    htmlFor="edit-plan-sort"
+                    className="mb-1 block text-[11px]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Sort Order
+                  </label>
+                  <input
+                    id="edit-plan-sort"
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={planDraft.sort_order}
+                    onChange={(e) => setPlanDraft((d) => ({ ...d, sort_order: e.target.value }))}
+                    className="mj-input w-full rounded-lg px-3 py-1.5 text-xs tabular-nums"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Included Features
+              </p>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {PLAN_FEATURE_FIELDS.map((f) => (
+                  <label
+                    key={f.key}
+                    className="mj-surface-subtle flex items-center gap-2 rounded-lg px-3 py-2 cursor-pointer"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(planDraft.features[f.key])}
+                      onChange={(e) =>
+                        setPlanDraft((d) => ({
+                          ...d,
+                          features: { ...d.features, [f.key]: e.target.checked },
+                        }))
+                      }
+                    />
+                    <span>{f.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-5 pt-1">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={(editingPlan.slug || '').toLowerCase() === 'free'}
+                  checked={Boolean(planDraft.is_active)}
+                  onChange={(e) => setPlanDraft((d) => ({ ...d, is_active: e.target.checked }))}
+                />
+                <span style={{ color: 'var(--text-primary)' }}>Active</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(planDraft.is_public)}
+                  onChange={(e) => setPlanDraft((d) => ({ ...d, is_public: e.target.checked }))}
+                />
+                <span style={{ color: 'var(--text-primary)' }}>Visible to customers (Public)</span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPlan(null)
+                  setPlanDraft(null)
+                  setPlanError('')
+                }}
+                className="mj-btn-secondary rounded-lg px-3 py-1.5 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={updatePlanMutation.isPending}
+                className="mj-btn-primary rounded-lg px-4 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+              >
+                {updatePlanMutation.isPending ? 'Saving...' : 'Save Plan Changes'}
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
 

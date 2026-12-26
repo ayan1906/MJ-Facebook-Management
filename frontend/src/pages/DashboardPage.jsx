@@ -139,14 +139,18 @@ export default function DashboardPage() {
     queryKey: ['customer', user?.id, 'billing-subscription'],
     queryFn: ({ signal }) => billingApi.getSubscription({ signal }),
     enabled: isAuthenticated,
-    staleTime: STALE_TIME.LIST,
+    staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: true,
   })
 
   const usageQuery = useQuery({
     queryKey: ['customer', user?.id, 'billing-usage'],
     queryFn: ({ signal }) => billingApi.getUsage({ signal }),
     enabled: isAuthenticated,
-    staleTime: STALE_TIME.LIST,
+    staleTime: 5_000,
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
   })
 
   const displayName =

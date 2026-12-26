@@ -91,19 +91,25 @@ export default function BillingPage() {
   const plansQuery = useQuery({
     queryKey: ['billing', 'plans'],
     queryFn: ({ signal }) => billingApi.getPlans({ signal }),
-    staleTime: STALE_TIME.SETTINGS,
+    staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: true,
   })
 
   const subQuery = useQuery({
     queryKey: ['customer', user?.id, 'billing-subscription'],
     queryFn: ({ signal }) => billingApi.getSubscription({ signal }),
-    staleTime: STALE_TIME.LIST,
+    staleTime: STALE_TIME.REALTIME,
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: true,
   })
 
   const usageQuery = useQuery({
     queryKey: ['customer', user?.id, 'billing-usage'],
     queryFn: ({ signal }) => billingApi.getUsage({ signal }),
-    staleTime: STALE_TIME.LIST,
+    staleTime: 5_000,
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
   })
 
   const methodsQuery = useQuery({
@@ -529,10 +535,34 @@ export default function BillingPage() {
                             <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
                             <span>{formatLimit(lim.reply_history_days)} days reply history</span>
                           </li>
+                          {feat.comment_auto_reply && (
+                            <li className="flex items-center gap-2">
+                              <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                              <span>Comment Auto Reply</span>
+                            </li>
+                          )}
+                          {feat.messenger_auto_reply && (
+                            <li className="flex items-center gap-2">
+                              <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                              <span>Messenger Auto Reply</span>
+                            </li>
+                          )}
                           {feat.ai_reply_byok && (
                             <li className="flex items-center gap-2">
                               <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
-                              <span>AI Reply (BYOK) &amp; Analytics</span>
+                              <span>AI Reply (BYOK)</span>
+                            </li>
+                          )}
+                          {feat.lead_capture && (
+                            <li className="flex items-center gap-2">
+                              <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                              <span>Lead Capture</span>
+                            </li>
+                          )}
+                          {feat.priority_support && (
+                            <li className="flex items-center gap-2">
+                              <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-primary)' }} />
+                              <span>Priority Support</span>
                             </li>
                           )}
                         </ul>
@@ -596,7 +626,10 @@ export default function BillingPage() {
                       { label: 'Scheduled Posts / Month', render: (p) => formatLimit(p.limits?.scheduled_posts_per_month) },
                       { label: 'Automation Rules', render: (p) => formatLimit(p.limits?.automation_rules) },
                       { label: 'Reply History', render: (p) => (p.limits?.reply_history_days ? `${formatLimit(p.limits.reply_history_days)} days` : '—') },
+                      { label: 'Comment Auto Reply', render: (p) => (p.features?.comment_auto_reply ? 'Included' : 'Not included') },
+                      { label: 'Messenger Auto Reply', render: (p) => (p.features?.messenger_auto_reply ? 'Included' : 'Not included') },
                       { label: 'AI Reply (BYOK)', render: (p) => (p.features?.ai_reply_byok ? 'Included' : 'Not included') },
+                      { label: 'Lead Capture', render: (p) => (p.features?.lead_capture ? 'Included' : 'Not included') },
                       { label: 'Priority Support / Processing', render: (p) => (p.features?.priority_processing || p.features?.priority_support ? 'Included' : 'Standard') },
                     ].map((row) => (
                       <tr key={row.label} className="hover:opacity-95">

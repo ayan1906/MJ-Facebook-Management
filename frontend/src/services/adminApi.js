@@ -70,6 +70,8 @@ export const adminApi = {
     apiClient.get('/api/v1/admin/billing/business-overview', options).then((r) => r.data),
   listBillingPlans: (options = {}) =>
     apiClient.get('/api/v1/admin/billing/plans', options).then((r) => r.data),
+  updateBillingPlan: (planId, payload) =>
+    apiClient.patch(`/api/v1/admin/billing/plans/${planId}`, payload).then((r) => r.data),
   listBillingCustomers: (params, options = {}) =>
     apiClient.get('/api/v1/admin/billing/customers', { params, ...options }).then((r) => r.data),
   listBillingSubscriptions: (params, options = {}) =>

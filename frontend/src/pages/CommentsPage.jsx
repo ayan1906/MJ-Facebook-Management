@@ -85,6 +85,7 @@ export default function CommentsPage() {
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'comments'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'reply-logs'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
     },
     onError: (err) => {
       setActionError(err?.response?.data?.detail || 'Failed to send reply to Facebook.')
@@ -99,6 +100,7 @@ export default function CommentsPage() {
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'comments'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'reply-logs'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
     },
     onError: (err) => {
       setActionError(err?.response?.data?.detail || 'Unable to retry this comment.')
@@ -122,6 +124,7 @@ export default function CommentsPage() {
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'comments'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'reply-logs'] })
       queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
     },
     onError: (err) => {
       setSyncNotice('')
