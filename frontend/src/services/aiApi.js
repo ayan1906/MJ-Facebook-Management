@@ -27,4 +27,9 @@ export const aiApi = {
 
   updateAISettings: (payload = {}) =>
     apiClient.put('/api/v1/ai/settings', payload).then((r) => r.data),
+
+  enhancePrompt: (target, draftText) =>
+    apiClient
+      .post('/api/v1/ai/enhance-prompt', { target, draft_text: draftText })
+      .then((r) => r.data),
 }

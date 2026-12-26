@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     meta_messenger_sync_conv_limit: int = 15
     meta_messenger_sync_message_limit: int = 10
 
+    # Platform-owned AI prompt enhancer (server-side only, never returned to frontend)
+    prompt_helper_provider: str = "xkiro"
+    prompt_helper_model: str = "qwen/qwen3-max:free"
+    prompt_helper_api_key: str = ""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.encryption import TokenEncryptionError, encrypt_token
 from app.core.security import get_current_user
 from app.database.session import get_db
@@ -65,6 +66,57 @@ class ProviderCredentialUpsert(BaseModel):
 
 class ProviderTestRequest(BaseModel):
     model: Optional[str] = Field(default=None, max_length=160)
+
+
+class PromptEnhanceRequest(BaseModel):
+    target: str = Field(pattern="^(profile|comment|messenger)$")
+    draft_text: str = Field(min_length=3, max_length=MAX_PROFILE_CONTEXT_CHARS)
+
+    @field_validator("draft_text")
+    @classmethod
+    def _strip_draft(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if len(cleaned) < 3:
+            raise ValueError("Write a short note or detail first (at least 3 characters).")
+        return cleaned
+
+
+PROMPT_ENHANCER_META_PROMPTS: dict[str, str] = {
+    "profile": (
+        "You are an expert prompt engineer for a Facebook Page management SaaS. "
+        "Convert the user's rough notes (English, Bangla, or Banglish) into a clean, concise, "
+        "structured Business & User Profile context block that an AI admin can use to answer customer questions.\n"
+        "Strict rules:\n"
+        "- Preserve 100% of real facts, brand names, prices, phone numbers, addresses, hours, and policies verbatim.\n"
+        "- NEVER invent or guess missing prices, phone numbers, links, stock, or policies.\n"
+        "- Omit empty/missing fields completely instead of leaving blank placeholders.\n"
+        "- Organize with short bullet labels (e.g. Brand, Purpose, Products & Pricing, Delivery, Hours, Order Process, Contact, Policies).\n"
+        "- Keep it compact to minimize future token usage.\n"
+        "- Output ONLY the final structured profile text (no intro, no markdown fences, no commentary)."
+    ),
+    "comment": (
+        "You are an expert prompt engineer specializing in natural, human-sounding Facebook comment auto-reply instructions. "
+        "Convert the user's rough notes (English, Bangla, or Banglish) into a clear, concise, production-ready system instruction "
+        "for replying to Facebook post comments.\n"
+        "Strict rules:\n"
+        "- Detect and preserve every keyword, language preference (e.g. always Bangla / Banglish / English), tone, emoji preference, and business rule from the user's input.\n"
+        "- Enforce: read the exact Facebook post caption + comment, answer specifically (never generic), keep replies short (1-2 casual human sentences), never sound robotic or mention being an AI, never invent unstated prices/facts.\n"
+        "- If details are missing from the post, instruct the admin to politely invite the user to inbox naturally.\n"
+        "- Keep it tight and well-structured to save tokens.\n"
+        "- Output ONLY the final system instruction text (no intro, no markdown fences, no commentary)."
+    ),
+    "messenger": (
+        "You are an expert prompt engineer specializing in natural, human-sounding Facebook Messenger chat instructions. "
+        "Convert the user's rough notes (English, Bangla, or Banglish) into a clear, concise, production-ready system instruction "
+        "for replying to Facebook Messenger chats.\n"
+        "Strict rules:\n"
+        "- Detect and preserve every keyword, language preference (e.g. always Bangla / Banglish / English), tone, emoji preference, and business rule from the user's input.\n"
+        "- Enforce: read previous conversation messages to maintain context without repeating questions, keep replies short and helpful (1-3 casual human sentences), never sound robotic or mention being an AI, never invent unstated prices/facts.\n"
+        "- Handle complaints/urgent queries calmly and empathetically.\n"
+        "- Keep it tight and well-structured to save tokens.\n"
+        "- Output ONLY the final system instruction text (no intro, no markdown fences, no commentary)."
+    ),
+}
 
 
 class AISettingsUpdate(BaseModel):
@@ -573,3 +625,72 @@ def update_ai_reply_settings(
         setting.messenger_reply_mode,
     )
     return _build_settings_response(db, current_user.workspace_id, setting)
+
+
+@router.post("/enhance-prompt")
+async def enhance_ai_prompt(
+    payload: PromptEnhanceRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Transform rough user notes into a polished, token-efficient system prompt using platform xKiro."""
+    settings = get_settings()
+    helper_key = settings.prompt_helper_api_key.strip()
+    helper_provider = (settings.prompt_helper_provider or "xkiro").strip().lower()
+    helper_model = (settings.prompt_helper_model or "qwen/qwen3-max:free").strip()
+
+    if not helper_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Prompt enhancer service is not configured on the server yet.",
+        )
+
+    meta_system = PROMPT_ENHANCER_META_PROMPTS[payload.target]
+    max_chars = (
+        MAX_PROFILE_CONTEXT_CHARS
+        if payload.target == "profile"
+        else MAX_INSTRUCTION_CHARS
+    )
+
+    try:
+        adapter = get_provider_adapter(helper_provider)
+        generated = await adapter.generate_reply(
+            api_key=helper_key,
+            model=helper_model,
+            user_message=f"User's rough notes:\n{payload.draft_text}",
+            system_instruction=meta_system,
+            max_output_tokens=1000,
+            temperature=0.3,
+        )
+    except AIProviderError as exc:
+        logger.warning(
+            "ai_prompt_enhance_failed workspace=%s target=%s provider=%s category=%s",
+            current_user.workspace_id,
+            payload.target,
+            helper_provider,
+            exc.category,
+        )
+        raise _map_provider_error_to_http(exc) from exc
+
+    enhanced = (generated.text or "").strip()
+    if enhanced.startswith("```") and enhanced.endswith("```"):
+        lines = enhanced.splitlines()
+        if len(lines) >= 2:
+            enhanced = "\n".join(lines[1:-1]).strip()
+    if not enhanced:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Prompt enhancer returned an empty response. Please try again.",
+        )
+
+    logger.info(
+        "ai_prompt_enhanced workspace=%s target=%s provider=%s model=%s out_len=%d",
+        current_user.workspace_id,
+        payload.target,
+        generated.provider,
+        generated.model,
+        len(enhanced),
+    )
+    return {
+        "target": payload.target,
+        "enhanced_text": enhanced[:max_chars],
+    }

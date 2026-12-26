@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wand2,
   Zap,
 } from 'lucide-react'
 import ConfirmDialog from '../components/ConfirmDialog'
@@ -426,6 +427,63 @@ export default function AiSettingsPage() {
       })
     },
   })
+
+  const enhanceMutation = useMutation({
+    mutationFn: ({ target, draftText }) => aiApi.enhancePrompt(target, draftText),
+    onSuccess: (res) => {
+      const enhanced = String(res?.enhanced_text || '').trim()
+      if (!enhanced) return
+      if (res.target === 'profile') {
+        setProfileDraft(enhanced)
+        setProfileNotice({
+          type: 'success',
+          text: 'Profile structured with AI. Review and click Save Profile Details.',
+        })
+      } else if (res.target === 'comment') {
+        setCommentDraft(enhanced)
+        setCommentNotice({
+          type: 'success',
+          text: 'Comment instruction enhanced with AI. Review and click Save.',
+        })
+      } else if (res.target === 'messenger') {
+        setMessengerDraft(enhanced)
+        setMessengerNotice({
+          type: 'success',
+          text: 'Messenger instruction enhanced with AI. Review and click Save.',
+        })
+      }
+    },
+    onError: (err, vars) => {
+      const notice = {
+        type: 'error',
+        text: extractErrorMessage(err, 'Unable to enhance prompt right now.'),
+      }
+      if (vars?.target === 'profile') setProfileNotice(notice)
+      else if (vars?.target === 'comment') setCommentNotice(notice)
+      else setMessengerNotice(notice)
+    },
+  })
+
+  function handleEnhance(target, rawText) {
+    const trimmed = String(rawText || '').trim()
+    if (enhanceMutation.isPending) return
+    if (trimmed.length < 3) {
+      const notice = {
+        type: 'error',
+        text: 'Write a few rough details first (at least 3 characters), then click AI Enhance.',
+      }
+      if (target === 'profile') setProfileNotice(notice)
+      else if (target === 'comment') setCommentNotice(notice)
+      else setMessengerNotice(notice)
+      return
+    }
+    if (target === 'profile') setProfileNotice(null)
+    else if (target === 'comment') setCommentNotice(null)
+    else setMessengerNotice(null)
+    enhanceMutation.mutate({ target, draftText: trimmed })
+  }
+
+  const enhancingTarget = enhanceMutation.isPending ? enhanceMutation.variables?.target : null
 
   const isCredentialBusy =
     saveKeyMutation.isPending ||
@@ -1287,14 +1345,26 @@ export default function AiSettingsPage() {
               <span>
                 {profileContext.length} / {MAX_PROFILE_CONTEXT_CHARS}
               </span>
-              <motion.button
-                type="submit"
-                whileTap={{ scale: 0.97 }}
-                disabled={saveProfileContextMutation.isPending || !profileChanged}
-                className="mj-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-              >
-                {saveProfileContextMutation.isPending ? 'Saving...' : 'Save Profile Details'}
-              </motion.button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  title="Turn rough notes into a clean profile prompt with AI"
+                  disabled={enhanceMutation.isPending || profileContext.trim().length < 3}
+                  onClick={() => handleEnhance('profile', profileContext)}
+                  className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <Wand2 className={`h-3.5 w-3.5 ${enhancingTarget === 'profile' ? 'animate-spin' : ''}`} />
+                  <span>{enhancingTarget === 'profile' ? 'Generating...' : 'AI Improve'}</span>
+                </button>
+                <motion.button
+                  type="submit"
+                  whileTap={{ scale: 0.97 }}
+                  disabled={saveProfileContextMutation.isPending || !profileChanged}
+                  className="mj-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {saveProfileContextMutation.isPending ? 'Saving...' : 'Save Profile Details'}
+                </motion.button>
+              </div>
             </div>
 
             <InlineNotice notice={profileNotice} onDismiss={() => setProfileNotice(null)} />
@@ -1339,14 +1409,26 @@ export default function AiSettingsPage() {
                 <span>
                   {commentInstruction.length} / {MAX_INSTRUCTION_CHARS}
                 </span>
-                <motion.button
-                  type="submit"
-                  whileTap={{ scale: 0.97 }}
-                  disabled={saveCommentInstructionMutation.isPending || !commentChanged}
-                  className="mj-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  {saveCommentInstructionMutation.isPending ? 'Saving...' : 'Save Comment Instruction'}
-                </motion.button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    title="Turn rough notes into a polished Comment AI instruction"
+                    disabled={enhanceMutation.isPending || commentInstruction.trim().length < 3}
+                    onClick={() => handleEnhance('comment', commentInstruction)}
+                    className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Wand2 className={`h-3.5 w-3.5 ${enhancingTarget === 'comment' ? 'animate-spin' : ''}`} />
+                    <span>{enhancingTarget === 'comment' ? 'Generating...' : 'AI Improve'}</span>
+                  </button>
+                  <motion.button
+                    type="submit"
+                    whileTap={{ scale: 0.97 }}
+                    disabled={saveCommentInstructionMutation.isPending || !commentChanged}
+                    className="mj-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {saveCommentInstructionMutation.isPending ? 'Saving...' : 'Save Comment Instruction'}
+                  </motion.button>
+                </div>
               </div>
 
               <InlineNotice notice={commentNotice} onDismiss={() => setCommentNotice(null)} />
@@ -1389,14 +1471,26 @@ export default function AiSettingsPage() {
                 <span>
                   {messengerInstruction.length} / {MAX_INSTRUCTION_CHARS}
                 </span>
-                <motion.button
-                  type="submit"
-                  whileTap={{ scale: 0.97 }}
-                  disabled={saveMessengerInstructionMutation.isPending || !messengerChanged}
-                  className="mj-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  {saveMessengerInstructionMutation.isPending ? 'Saving...' : 'Save Messenger Instruction'}
-                </motion.button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    title="Turn rough notes into a polished Messenger AI instruction"
+                    disabled={enhanceMutation.isPending || messengerInstruction.trim().length < 3}
+                    onClick={() => handleEnhance('messenger', messengerInstruction)}
+                    className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Wand2 className={`h-3.5 w-3.5 ${enhancingTarget === 'messenger' ? 'animate-spin' : ''}`} />
+                    <span>{enhancingTarget === 'messenger' ? 'Generating...' : 'AI Improve'}</span>
+                  </button>
+                  <motion.button
+                    type="submit"
+                    whileTap={{ scale: 0.97 }}
+                    disabled={saveMessengerInstructionMutation.isPending || !messengerChanged}
+                    className="mj-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {saveMessengerInstructionMutation.isPending ? 'Saving...' : 'Save Messenger Instruction'}
+                  </motion.button>
+                </div>
               </div>
 
               <InlineNotice notice={messengerNotice} onDismiss={() => setMessengerNotice(null)} />
