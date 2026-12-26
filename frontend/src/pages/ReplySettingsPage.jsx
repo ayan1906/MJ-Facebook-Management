@@ -256,6 +256,22 @@ export default function ReplySettingsPage() {
         subtitle="Configure independent auto-reply rules and defaults for Comments and Messenger."
       />
 
+      <div
+        className="mj-surface-subtle rounded-xl px-4 py-3 text-xs"
+        style={{ color: 'var(--text-secondary)' }}
+      >
+        Workspace reply modes (AI Reply / Auto Reply / Manual) are configured in{' '}
+        <Link
+          to="/ai-settings"
+          className="font-medium underline"
+          style={{ color: 'var(--text-primary)' }}
+        >
+          AI Settings
+        </Link>
+        . The legacy Auto-Reply switches on this page control <strong>auto_reply</strong> mode
+        only and do not disable <strong>ai_reply</strong> mode.
+      </div>
+
       {/* Channel Tabs */}
       <div className="flex items-center gap-2 border-b pb-3" style={{ borderColor: 'var(--border-subtle)' }}>
         {[

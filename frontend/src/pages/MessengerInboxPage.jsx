@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'motion/react'
 import {
@@ -19,6 +20,13 @@ import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
 import { messengerApi } from '../services/messengerApi'
 import { pagesApi } from '../services/pagesApi'
+import {
+  canRetryMessengerMessage,
+  formatAiMeta,
+  formatDeliveryStatusLabel,
+  formatReplyModeLabel,
+  parseAiError,
+} from '../utils/aiErrors'
 import { TRANSITION_FAST } from '../utils/motion'
 
 function formatTime(iso) {
@@ -31,6 +39,10 @@ function formatTime(iso) {
     hour: '2-digit',
     minute: '2-digit',
   })
+}
+
+function formatMessengerReplyMode(msg) {
+  return formatReplyModeLabel(msg.reply_mode, msg.matched_rule_name)
 }
 
 export default function MessengerInboxPage() {
@@ -458,6 +470,13 @@ export default function MessengerInboxPage() {
                     messages.map((msg) => {
                       const isCustomer = msg.sender_type === 'customer'
                       const isFailed = msg.delivery_status === 'failed'
+                      const hasBody = Boolean(String(msg.body || '').trim())
+                      const parsedErr = isFailed ? parseAiError(msg.error_message) : null
+                      const aiMeta = !isCustomer ? formatAiMeta(msg.ai_provider, msg.ai_model) : ''
+                      const canRetry = canRetryMessengerMessage(msg, withinWindow)
+                      const statusLabel = !isCustomer
+                        ? formatDeliveryStatusLabel(msg.delivery_status)
+                        : ''
                       return (
                         <motion.div
                           key={msg.id}
@@ -466,44 +485,97 @@ export default function MessengerInboxPage() {
                           transition={TRANSITION_FAST}
                           className={`flex flex-col ${isCustomer ? 'items-start' : 'items-end'}`}
                         >
-                          <div
-                            className="max-w-[80%] space-y-1 rounded-xl px-3.5 py-2.5 text-sm"
-                            style={
-                              isCustomer
-                                ? {
-                                    backgroundColor: 'var(--bg-surface)',
-                                    color: 'var(--text-primary)',
-                                    border: '1px solid var(--border-subtle)',
-                                  }
-                                : isFailed
+                          {isFailed && !hasBody ? (
+                            <div
+                              className="max-w-[85%] space-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs"
+                              style={{
+                                backgroundColor: 'var(--bg-offwhite)',
+                                color: 'var(--text-on-offwhite)',
+                                borderColor: 'var(--border-strong)',
+                              }}
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                <span>{parsedErr?.title || 'Reply failed'}</span>
+                                {parsedErr?.category && (
+                                  <span className="rounded border border-current px-1.5 py-0.5 text-[10px] font-medium uppercase">
+                                    {parsedErr.category}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="opacity-90 leading-relaxed">
+                                {parsedErr?.description || 'No reply was generated or sent.'}
+                              </p>
+                              {parsedErr?.detail && parsedErr.detail !== parsedErr.description && (
+                                <p className="text-[11px] opacity-75 break-words">
+                                  Details: {parsedErr.detail}
+                                </p>
+                              )}
+                              {parsedErr?.actionTo && parsedErr?.actionLabel && (
+                                <Link
+                                  to={parsedErr.actionTo}
+                                  className="inline-block pt-0.5 text-[11px] font-semibold underline"
+                                >
+                                  {parsedErr.actionLabel}
+                                </Link>
+                              )}
+                            </div>
+                          ) : (
+                            <div
+                              className="max-w-[80%] space-y-1 rounded-xl px-3.5 py-2.5 text-sm"
+                              style={
+                                isCustomer
                                   ? {
-                                      backgroundColor: 'var(--bg-offwhite)',
-                                      color: 'var(--text-on-offwhite)',
-                                      border: '1px solid var(--border-strong)',
+                                      backgroundColor: 'var(--bg-surface)',
+                                      color: 'var(--text-primary)',
+                                      border: '1px solid var(--border-subtle)',
                                     }
-                                  : {
-                                      backgroundColor: 'var(--bg-inverse)',
-                                      color: 'var(--text-inverse)',
-                                    }
-                            }
-                          >
-                            <p className="whitespace-pre-wrap break-words">{msg.body}</p>
-                            {msg.postback_payload && (
-                              <p className="text-[11px] opacity-75">
-                                Payload: {msg.postback_payload}
-                              </p>
-                            )}
-                            {msg.attachments?.length > 0 && (
-                              <p className="text-[11px] opacity-75">
-                                Attachments: {msg.attachments.map((a) => a.type).join(', ')}
-                              </p>
-                            )}
-                            {isFailed && msg.error_message && (
-                              <p className="pt-1 text-[11px] opacity-90">
-                                Error: {msg.error_message}
-                              </p>
-                            )}
-                          </div>
+                                  : isFailed
+                                    ? {
+                                        backgroundColor: 'var(--bg-offwhite)',
+                                        color: 'var(--text-on-offwhite)',
+                                        border: '1px solid var(--border-strong)',
+                                      }
+                                    : {
+                                        backgroundColor: 'var(--bg-inverse)',
+                                        color: 'var(--text-inverse)',
+                                      }
+                              }
+                            >
+                              <p className="whitespace-pre-wrap break-words">{msg.body}</p>
+                              {msg.postback_payload && (
+                                <p className="text-[11px] opacity-75">
+                                  Payload: {msg.postback_payload}
+                                </p>
+                              )}
+                              {msg.attachments?.length > 0 && (
+                                <p className="text-[11px] opacity-75">
+                                  Attachments: {msg.attachments.map((a) => a.type).join(', ')}
+                                </p>
+                              )}
+                              {isFailed && parsedErr && (
+                                <div className="space-y-1 border-t border-current/20 pt-1.5 text-[11px]">
+                                  <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                                    <span>{parsedErr.title}</span>
+                                    {parsedErr.category && (
+                                      <span className="rounded border border-current px-1 py-0 text-[9px] uppercase">
+                                        {parsedErr.category}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="opacity-90">{parsedErr.description}</p>
+                                  {parsedErr.actionTo && parsedErr.actionLabel && (
+                                    <Link
+                                      to={parsedErr.actionTo}
+                                      className="inline-block font-semibold underline"
+                                    >
+                                      {parsedErr.actionLabel}
+                                    </Link>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
                           <div
                             className="mt-1 flex flex-wrap items-center gap-2 text-[11px]"
                             style={{ color: 'var(--text-muted)' }}
@@ -511,15 +583,18 @@ export default function MessengerInboxPage() {
                             <span>
                               {isCustomer
                                 ? activeConversation.customer_name
-                                : msg.reply_mode === 'auto'
-                                  ? msg.matched_rule_name
-                                    ? `Auto (${msg.matched_rule_name})`
-                                    : 'Auto-Reply'
-                                  : 'Manual Reply'}{' '}
-                              · {formatTime(msg.timestamp)}
-                              {!isCustomer ? ` · ${msg.delivery_status}` : ''}
+                                : formatMessengerReplyMode(msg)}
+                              {aiMeta ? ` · ${aiMeta}` : ''}
+                              {' · '}
+                              {formatTime(msg.timestamp)}
                             </span>
-                            {isFailed && withinWindow && (
+                            {!isCustomer && statusLabel && (
+                              <StatusBadge
+                                status={msg.delivery_status}
+                                label={statusLabel}
+                              />
+                            )}
+                            {canRetry && (
                               <button
                                 type="button"
                                 disabled={retryMutation.isPending}

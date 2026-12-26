@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { motion } from 'motion/react'
 import { FileText, RefreshCw } from 'lucide-react'
@@ -10,6 +11,11 @@ import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
 import { automationApi } from '../services/automationApi'
 import { pagesApi } from '../services/pagesApi'
+import {
+  formatAiMeta,
+  formatReplyModeLabel,
+  parseAiError,
+} from '../utils/aiErrors'
 import { fadeUpItem, staggerContainer } from '../utils/motion'
 
 const PAGE_SIZE = 20
@@ -179,7 +185,10 @@ export default function ReplyLogsPage() {
                 className="divide-y"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
-                {logs.map((log) => (
+                {logs.map((log) => {
+                  const aiMeta = formatAiMeta(log.ai_provider, log.ai_model)
+                  const parsedErr = log.error_message ? parseAiError(log.error_message) : null
+                  return (
                   <motion.tr
                     key={log.id}
                     variants={fadeUpItem}
@@ -209,10 +218,41 @@ export default function ReplyLogsPage() {
                       style={{ color: 'var(--text-primary)' }}
                     >
                       <div>{log.generated_reply || '—'}</div>
-                      {log.error_message && (
-                        <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          Error: {log.error_message}
-                        </p>
+                      {(log.reply_mode || aiMeta) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {log.reply_mode && (
+                            <StatusBadge
+                              status={log.reply_mode}
+                              label={formatReplyModeLabel(log.reply_mode)}
+                            />
+                          )}
+                          {aiMeta && <span>{aiMeta}</span>}
+                        </div>
+                      )}
+                      {parsedErr && (
+                        <div className="mt-1.5 space-y-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          <div className="flex flex-wrap items-center gap-1 font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            <span>{parsedErr.title}</span>
+                            {parsedErr.category && (
+                              <span
+                                className="rounded border px-1 py-0 text-[9px] uppercase"
+                                style={{ borderColor: 'var(--border-strong)' }}
+                              >
+                                {parsedErr.category}
+                              </span>
+                            )}
+                          </div>
+                          <p>{parsedErr.description}</p>
+                          {parsedErr.actionTo && parsedErr.actionLabel && (
+                            <Link
+                              to={parsedErr.actionTo}
+                              className="inline-block font-medium underline"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              {parsedErr.actionLabel}
+                            </Link>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td
@@ -231,7 +271,8 @@ export default function ReplyLogsPage() {
                       <StatusBadge status={log.status} />
                     </td>
                   </motion.tr>
-                ))}
+                  )
+                })}
               </motion.tbody>
             </table>
           </div>

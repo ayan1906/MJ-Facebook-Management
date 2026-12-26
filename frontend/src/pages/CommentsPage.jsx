@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'motion/react'
 import { AlertTriangle, MessageSquare, RefreshCw, Search, Send } from 'lucide-react'
@@ -11,9 +11,19 @@ import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
 import { automationApi } from '../services/automationApi'
 import { pagesApi } from '../services/pagesApi'
+import {
+  canRetryComment,
+  formatAiMeta,
+  formatReplyModeLabel,
+  parseAiError,
+} from '../utils/aiErrors'
 import { TRANSITION_FAST, fadeUpItem, staggerContainer } from '../utils/motion'
 
 const PAGE_SIZE = 20
+
+function formatCommentReplyMode(mode) {
+  return formatReplyModeLabel(mode)
+}
 
 function formatDateTime(iso) {
   if (!iso) return ''
@@ -238,6 +248,7 @@ export default function CommentsPage() {
         >
           <option value="all">All Statuses</option>
           <option value="pending">Pending</option>
+          <option value="processing">Processing</option>
           <option value="replied">Replied</option>
           <option value="failed">Failed</option>
           <option value="skipped">Skipped</option>
@@ -273,7 +284,11 @@ export default function CommentsPage() {
           animate="animate"
           className="space-y-3"
         >
-          {items.map((comment) => (
+          {items.map((comment) => {
+            const parsedErr = comment.error_message ? parseAiError(comment.error_message) : null
+            const aiMeta = formatAiMeta(comment.ai_provider, comment.ai_model)
+            const allowRetry = canRetryComment(comment)
+            return (
             <motion.div
               key={comment.id}
               variants={fadeUpItem}
@@ -297,6 +312,7 @@ export default function CommentsPage() {
                   <p className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
                     {comment.page_name || 'Facebook Page'}
                     {comment.fb_post_id ? ` · Post ID: ${comment.fb_post_id}` : ''}
+                    {aiMeta ? ` · ${aiMeta}` : ''}
                   </p>
                 </div>
 
@@ -304,7 +320,7 @@ export default function CommentsPage() {
                   <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
                     {formatDateTime(comment.received_at)}
                   </span>
-                  {comment.reply_status === 'failed' && !comment.is_deleted && (
+                  {allowRetry && (
                     <button
                       type="button"
                       disabled={retryMutation.isPending}
@@ -339,7 +355,8 @@ export default function CommentsPage() {
                     className="text-[11px] font-semibold uppercase tracking-wider"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    {comment.reply_mode === 'auto' ? 'MJ Auto Reply' : 'Manual Reply'}
+                    {formatCommentReplyMode(comment.reply_mode)}
+                    {aiMeta ? ` · ${aiMeta}` : ''}
                   </p>
                   <p className="mt-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
                     {comment.reply_text}
@@ -347,16 +364,39 @@ export default function CommentsPage() {
                 </div>
               )}
 
-              {comment.error_message && (
-                <p
-                  className="mt-2.5 inline-block rounded-md px-2.5 py-1 text-xs font-medium"
+              {parsedErr && (
+                <div
+                  className="mt-2.5 space-y-1 rounded-lg border px-3 py-2 text-xs"
                   style={{
                     backgroundColor: 'var(--bg-offwhite)',
                     color: 'var(--text-on-offwhite)',
+                    borderColor: 'var(--border-strong)',
                   }}
                 >
-                  {comment.error_message}
-                </p>
+                  <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{parsedErr.title}</span>
+                    {parsedErr.category && (
+                      <span className="rounded border border-current px-1.5 py-0.5 text-[10px] font-medium uppercase">
+                        {parsedErr.category}
+                      </span>
+                    )}
+                  </div>
+                  <p className="opacity-90">{parsedErr.description}</p>
+                  {parsedErr.detail && parsedErr.detail !== parsedErr.description && (
+                    <p className="text-[11px] opacity-75 break-words">
+                      Details: {parsedErr.detail}
+                    </p>
+                  )}
+                  {parsedErr.actionTo && parsedErr.actionLabel && (
+                    <Link
+                      to={parsedErr.actionTo}
+                      className="inline-block text-[11px] font-semibold underline"
+                    >
+                      {parsedErr.actionLabel}
+                    </Link>
+                  )}
+                </div>
               )}
 
               <AnimatePresence>
@@ -405,7 +445,8 @@ export default function CommentsPage() {
                 )}
               </AnimatePresence>
             </motion.div>
-          ))}
+            )
+          })}
 
           {totalPages > 1 && (
             <div className="flex items-center justify-between pt-2 text-xs" style={{ color: 'var(--text-muted)' }}>

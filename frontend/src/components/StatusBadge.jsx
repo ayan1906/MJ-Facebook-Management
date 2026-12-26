@@ -2,7 +2,14 @@ export default function StatusBadge({ status, label }) {
   const key = String(status || '').toLowerCase()
   const text = label || (key ? key.charAt(0).toUpperCase() + key.slice(1) : '')
 
-  const isHighContrast = key === 'replied' || key === 'success' || key === 'connected' || key === 'auto'
+  const isHighContrast =
+    key === 'replied' ||
+    key === 'success' ||
+    key === 'connected' ||
+    key === 'auto' ||
+    key === 'ai_reply' ||
+    key === 'sent' ||
+    key === 'delivered'
   const isFailed =
     key === 'failed' ||
     key === 'expired' ||
