@@ -1,0 +1,527 @@
+from datetime import datetime, timezone
+import logging
+from typing import Any, Optional
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.core.encryption import TokenEncryptionError, encrypt_token
+from app.core.security import get_current_user
+from app.database.session import get_db
+from app.models.ai_config import WorkspaceAICredential
+from app.models.reply_setting import ReplySetting
+from app.models.user import User
+from app.services.ai_providers import (
+    AIProviderError,
+    SUPPORTED_PROVIDERS,
+    decrypt_workspace_api_key,
+    get_provider_adapter,
+    sanitize_error_text,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/ai", tags=["ai"])
+
+ALLOWED_REPLY_MODES = ("ai_reply", "auto_reply", "manual")
+MAX_INSTRUCTION_CHARS = 4000
+PROVIDER_DISPLAY_NAMES = {
+    "gemini": "Google Gemini",
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
+    "xkiro": "xKiro",
+}
+
+
+class ProviderCredentialUpsert(BaseModel):
+    api_key: Optional[str] = Field(default=None, min_length=1, max_length=512)
+    selected_model: Optional[str] = Field(default=None, max_length=160)
+
+    @field_validator("api_key")
+    @classmethod
+    def _strip_key(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("API key cannot be blank.")
+        return cleaned
+
+    @field_validator("selected_model")
+    @classmethod
+    def _strip_model(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return value.strip()
+
+
+class ProviderTestRequest(BaseModel):
+    model: Optional[str] = Field(default=None, max_length=160)
+
+
+class AISettingsUpdate(BaseModel):
+    active_ai_provider: Optional[str] = Field(default=None, max_length=32)
+    selected_model: Optional[str] = Field(default=None, max_length=160)
+    comment_reply_mode: Optional[str] = Field(default=None, max_length=24)
+    messenger_reply_mode: Optional[str] = Field(default=None, max_length=24)
+    comment_ai_instruction: Optional[str] = Field(default=None, max_length=MAX_INSTRUCTION_CHARS)
+    messenger_ai_instruction: Optional[str] = Field(default=None, max_length=MAX_INSTRUCTION_CHARS)
+
+
+def _normalize_provider(provider: str) -> str:
+    key = (provider or "").strip().lower()
+    if key not in SUPPORTED_PROVIDERS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported AI provider. Allowed: {', '.join(SUPPORTED_PROVIDERS)}.",
+        )
+    return key
+
+
+def _validate_model_for_provider(provider_key: str, model: str | None) -> str | None:
+    if model is None:
+        return None
+    cleaned = model.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 160:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Model ID must be 160 characters or fewer.",
+        )
+    if provider_key == "xkiro" and "/" not in cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="xKiro model IDs must include a vendor prefix (e.g. 'vendor/model').",
+        )
+    return cleaned
+
+
+def _validate_reply_mode(mode: str | None) -> str:
+    cleaned = (mode or "").strip().lower()
+    if cleaned not in ALLOWED_REPLY_MODES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid reply mode. Allowed: {', '.join(ALLOWED_REPLY_MODES)}.",
+        )
+    return cleaned
+
+
+def _get_or_create_reply_setting(db: Session, workspace_id: uuid.UUID) -> ReplySetting:
+    setting = db.scalar(select(ReplySetting).where(ReplySetting.workspace_id == workspace_id))
+    if setting is None:
+        setting = ReplySetting(
+            workspace_id=workspace_id,
+            comment_auto_reply=False,
+            messenger_auto_reply=False,
+            comment_reply_mode="auto_reply",
+            messenger_reply_mode="auto_reply",
+        )
+        db.add(setting)
+        db.commit()
+        db.refresh(setting)
+    return setting
+
+
+def _serialize_provider_status(
+    provider_key: str,
+    cred: WorkspaceAICredential | None,
+    active_provider: str | None,
+) -> dict[str, Any]:
+    """Return strictly safe provider metadata — NEVER raw or encrypted API keys."""
+    has_key = bool(cred is not None and cred.encrypted_api_key)
+    return {
+        "provider": provider_key,
+        "display_name": PROVIDER_DISPLAY_NAMES.get(provider_key, provider_key),
+        "has_key": has_key,
+        "key_last4": cred.key_last4 if has_key and cred is not None else None,
+        "selected_model": cred.selected_model if cred is not None else None,
+        "is_active": bool(active_provider and active_provider == provider_key),
+        "last_tested_at": cred.last_tested_at.isoformat()
+        if cred is not None and cred.last_tested_at
+        else None,
+        "last_test_status": cred.last_test_status if cred is not None else None,
+        "last_test_error": cred.last_test_error if cred is not None else None,
+    }
+
+
+def _list_workspace_providers_payload(
+    db: Session,
+    workspace_id: uuid.UUID,
+    active_provider: str | None,
+) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(WorkspaceAICredential).where(WorkspaceAICredential.workspace_id == workspace_id)
+    ).all()
+    by_provider = {row.provider: row for row in rows}
+    return [
+        _serialize_provider_status(p, by_provider.get(p), active_provider)
+        for p in SUPPORTED_PROVIDERS
+    ]
+
+
+def _map_provider_error_to_http(exc: AIProviderError) -> HTTPException:
+    if exc.category == "invalid_key":
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_error_text(str(exc)),
+        )
+    if exc.category == "rate_limit":
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=sanitize_error_text(str(exc)),
+        )
+    if exc.category == "timeout":
+        return HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=sanitize_error_text(str(exc)),
+        )
+    if exc.category in {"model_not_found", "invalid_request", "unknown_provider"}:
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_error_text(str(exc)),
+        )
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=sanitize_error_text(str(exc)),
+    )
+
+
+def _build_settings_response(
+    db: Session,
+    workspace_id: uuid.UUID,
+    setting: ReplySetting,
+) -> dict[str, Any]:
+    providers = _list_workspace_providers_payload(db, workspace_id, setting.active_ai_provider)
+    active_meta = next(
+        (p for p in providers if p["provider"] == setting.active_ai_provider),
+        None,
+    )
+    return {
+        "active_ai_provider": setting.active_ai_provider,
+        "selected_model": active_meta["selected_model"] if active_meta else None,
+        "comment_reply_mode": setting.comment_reply_mode or "auto_reply",
+        "messenger_reply_mode": setting.messenger_reply_mode or "auto_reply",
+        "comment_ai_instruction": setting.comment_ai_instruction or "",
+        "messenger_ai_instruction": setting.messenger_ai_instruction or "",
+        "providers": providers,
+    }
+
+
+@router.get("/providers")
+def list_ai_providers(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List all supported AI providers and safe credential status for the current workspace."""
+    setting = _get_or_create_reply_setting(db, current_user.workspace_id)
+    return {
+        "active_ai_provider": setting.active_ai_provider,
+        "items": _list_workspace_providers_payload(
+            db, current_user.workspace_id, setting.active_ai_provider
+        ),
+    }
+
+
+@router.put("/providers/{provider}")
+def upsert_ai_provider_credential(
+    provider: str,
+    payload: ProviderCredentialUpsert,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Save or update an encrypted AI provider API key and/or model for the current workspace."""
+    provider_key = _normalize_provider(provider)
+    validated_model = _validate_model_for_provider(provider_key, payload.selected_model)
+    fields = payload.model_fields_set
+
+    cred = db.scalar(
+        select(WorkspaceAICredential).where(
+            WorkspaceAICredential.workspace_id == current_user.workspace_id,
+            WorkspaceAICredential.provider == provider_key,
+        )
+    )
+
+    if cred is None and not payload.api_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="API key is required when configuring a provider for the first time.",
+        )
+
+    if cred is None:
+        cred = WorkspaceAICredential(
+            workspace_id=current_user.workspace_id,
+            provider=provider_key,
+        )
+        db.add(cred)
+
+    if "api_key" in fields and payload.api_key is not None:
+        try:
+            encrypted = encrypt_token(payload.api_key)
+        except TokenEncryptionError as exc:
+            logger.error("ai_key_encrypt_failed workspace=%s provider=%s", current_user.workspace_id, provider_key)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Server encryption is not properly configured.",
+            ) from exc
+        cred.encrypted_api_key = encrypted
+        cred.key_last4 = payload.api_key[-4:] if len(payload.api_key) >= 4 else payload.api_key
+        # Reset stale test results whenever the credential changes
+        cred.last_tested_at = None
+        cred.last_test_status = None
+        cred.last_test_error = None
+
+    if "selected_model" in fields:
+        cred.selected_model = validated_model
+
+    try:
+        db.commit()
+        db.refresh(cred)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("ai_credential_save_failed workspace=%s provider=%s", current_user.workspace_id, provider_key)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save AI provider credential.",
+        ) from exc
+
+    setting = _get_or_create_reply_setting(db, current_user.workspace_id)
+    logger.info("ai_credential_saved workspace=%s provider=%s has_model=%s", current_user.workspace_id, provider_key, bool(cred.selected_model))
+    return _serialize_provider_status(provider_key, cred, setting.active_ai_provider)
+
+
+@router.delete("/providers/{provider}")
+def delete_ai_provider_credential(
+    provider: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Delete a saved AI provider credential from the current workspace."""
+    provider_key = _normalize_provider(provider)
+    cred = db.scalar(
+        select(WorkspaceAICredential).where(
+            WorkspaceAICredential.workspace_id == current_user.workspace_id,
+            WorkspaceAICredential.provider == provider_key,
+        )
+    )
+    if cred is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No saved credential found for provider '{provider_key}'.",
+        )
+
+    setting = _get_or_create_reply_setting(db, current_user.workspace_id)
+    if setting.active_ai_provider == provider_key:
+        setting.active_ai_provider = None
+
+    try:
+        db.delete(cred)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("ai_credential_delete_failed workspace=%s provider=%s", current_user.workspace_id, provider_key)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete AI provider credential.",
+        ) from exc
+
+    logger.info("ai_credential_deleted workspace=%s provider=%s", current_user.workspace_id, provider_key)
+    return {
+        "deleted": True,
+        "provider": provider_key,
+        "active_ai_provider": setting.active_ai_provider,
+    }
+
+
+@router.get("/providers/{provider}/models")
+async def list_ai_provider_models(
+    provider: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fetch normalized available models dynamically from the configured provider."""
+    provider_key = _normalize_provider(provider)
+    api_key: str | None = None
+
+    if provider_key == "xkiro":
+        # xKiro GET /v1/models is public; decrypt saved key if present
+        cred = db.scalar(
+            select(WorkspaceAICredential).where(
+                WorkspaceAICredential.workspace_id == current_user.workspace_id,
+                WorkspaceAICredential.provider == provider_key,
+            )
+        )
+        if cred is not None and cred.encrypted_api_key:
+            try:
+                _, api_key = decrypt_workspace_api_key(db, current_user.workspace_id, provider_key)
+            except AIProviderError:
+                api_key = None
+    else:
+        try:
+            _, api_key = decrypt_workspace_api_key(db, current_user.workspace_id, provider_key)
+        except AIProviderError as exc:
+            raise _map_provider_error_to_http(exc) from exc
+
+    adapter = get_provider_adapter(provider_key)
+    try:
+        models = await adapter.list_models(api_key=api_key)
+    except AIProviderError as exc:
+        raise _map_provider_error_to_http(exc) from exc
+
+    return {
+        "provider": provider_key,
+        "items": [
+            {"id": m.id, "display_name": m.display_name, "provider": m.provider}
+            for m in models
+        ],
+    }
+
+
+@router.post("/providers/{provider}/test")
+async def test_ai_provider_connection(
+    provider: str,
+    payload: ProviderTestRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Test a saved AI provider credential without activating or changing the active provider."""
+    provider_key = _normalize_provider(provider)
+    try:
+        cred, api_key = decrypt_workspace_api_key(db, current_user.workspace_id, provider_key)
+    except AIProviderError as exc:
+        raise _map_provider_error_to_http(exc) from exc
+
+    requested_model = payload.model if payload and payload.model else cred.selected_model
+    model_to_test = _validate_model_for_provider(provider_key, requested_model)
+
+    adapter = get_provider_adapter(provider_key)
+    result = await adapter.test_connection(api_key=api_key, model=model_to_test)
+
+    now = datetime.now(timezone.utc)
+    cred.last_tested_at = now
+    cred.last_test_status = "ok" if result.ok else "failed"
+    cred.last_test_error = None if result.ok else sanitize_error_text(result.message, secret=api_key)
+
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("ai_test_persist_failed workspace=%s provider=%s", current_user.workspace_id, provider_key)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to record connection test result.",
+        ) from exc
+
+    logger.info(
+        "ai_connection_tested workspace=%s provider=%s ok=%s category=%s",
+        current_user.workspace_id,
+        provider_key,
+        result.ok,
+        result.error_category,
+    )
+    return {
+        "ok": result.ok,
+        "provider": provider_key,
+        "model": result.model,
+        "message": sanitize_error_text(result.message, secret=api_key),
+        "latency_ms": result.latency_ms,
+        "error_category": result.error_category,
+        "last_tested_at": now.isoformat(),
+        "last_test_status": cred.last_test_status,
+    }
+
+
+@router.get("/settings")
+def get_ai_reply_settings(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return workspace AI reply settings and safe provider metadata."""
+    setting = _get_or_create_reply_setting(db, current_user.workspace_id)
+    return _build_settings_response(db, current_user.workspace_id, setting)
+
+
+@router.put("/settings")
+def update_ai_reply_settings(
+    payload: AISettingsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Update workspace AI provider activation, channel reply modes, and system instructions."""
+    setting = _get_or_create_reply_setting(db, current_user.workspace_id)
+    fields = payload.model_fields_set
+
+    if "active_ai_provider" in fields:
+        if payload.active_ai_provider is None or not payload.active_ai_provider.strip():
+            setting.active_ai_provider = None
+        else:
+            provider_key = _normalize_provider(payload.active_ai_provider)
+            cred = db.scalar(
+                select(WorkspaceAICredential).where(
+                    WorkspaceAICredential.workspace_id == current_user.workspace_id,
+                    WorkspaceAICredential.provider == provider_key,
+                )
+            )
+            if cred is None or not cred.encrypted_api_key:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Save an API key for '{provider_key}' before activating it.",
+                )
+            setting.active_ai_provider = provider_key
+
+    if "selected_model" in fields:
+        target_provider = setting.active_ai_provider
+        if not target_provider:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Select and activate an AI provider before setting a model.",
+            )
+        validated_model = _validate_model_for_provider(target_provider, payload.selected_model)
+        cred = db.scalar(
+            select(WorkspaceAICredential).where(
+                WorkspaceAICredential.workspace_id == current_user.workspace_id,
+                WorkspaceAICredential.provider == target_provider,
+            )
+        )
+        if cred is None or not cred.encrypted_api_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"No saved credential found for provider '{target_provider}'.",
+            )
+        cred.selected_model = validated_model
+
+    if "comment_reply_mode" in fields and payload.comment_reply_mode is not None:
+        setting.comment_reply_mode = _validate_reply_mode(payload.comment_reply_mode)
+
+    if "messenger_reply_mode" in fields and payload.messenger_reply_mode is not None:
+        setting.messenger_reply_mode = _validate_reply_mode(payload.messenger_reply_mode)
+
+    if "comment_ai_instruction" in fields:
+        setting.comment_ai_instruction = (payload.comment_ai_instruction or "").strip() or None
+
+    if "messenger_ai_instruction" in fields:
+        setting.messenger_ai_instruction = (payload.messenger_ai_instruction or "").strip() or None
+
+    try:
+        db.commit()
+        db.refresh(setting)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("ai_settings_update_failed workspace=%s", current_user.workspace_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update AI reply settings.",
+        ) from exc
+
+    logger.info(
+        "ai_settings_updated workspace=%s active=%s comment_mode=%s messenger_mode=%s",
+        current_user.workspace_id,
+        setting.active_ai_provider,
+        setting.comment_reply_mode,
+        setting.messenger_reply_mode,
+    )
+    return _build_settings_response(db, current_user.workspace_id, setting)

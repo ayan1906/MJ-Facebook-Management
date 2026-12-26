@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1 import (
+    ai,
     announcements,
     auth,
     comments,
@@ -28,5 +29,6 @@ api_v1_router.include_router(messenger.router)
 api_v1_router.include_router(knowledge.router)
 api_v1_router.include_router(settings.router)
 api_v1_router.include_router(logs.router)
+api_v1_router.include_router(ai.router)
 api_v1_router.include_router(webhooks.router)
 api_v1_router.include_router(admin_router)
