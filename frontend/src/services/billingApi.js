@@ -1,5 +1,49 @@
 import apiClient from './api'
 
+export const LIMIT_ERROR_CODES = new Set([
+  'DAILY_COMMENT_LIMIT_REACHED',
+  'DAILY_MESSENGER_LIMIT_REACHED',
+  'MONTHLY_POST_LIMIT_REACHED',
+  'PAGE_LIMIT_REACHED',
+  'TEAM_MEMBER_LIMIT_REACHED',
+  'AUTOMATION_LIMIT_REACHED',
+  'FEATURE_NOT_INCLUDED',
+  'subscription_limit_exceeded',
+])
+
+export function extractLimitError(err) {
+  const data = err?.response?.data
+  if (!data) return null
+  const detailObj =
+    data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
+      ? data.detail
+      : null
+  const candidate = detailObj || data
+  const code = candidate?.error
+  if (!code) return null
+  if (LIMIT_ERROR_CODES.has(code) || candidate?.upgrade_required === true) {
+    return {
+      error: code,
+      metric: candidate.metric || '',
+      used: Number(candidate.used ?? 0),
+      limit: Number(candidate.limit ?? 0),
+      remaining: Number(
+        candidate.remaining ?? Math.max(0, Number(candidate.limit ?? 0) - Number(candidate.used ?? 0)),
+      ),
+      plan: candidate.plan || 'Current plan',
+      reset_at: candidate.reset_at || null,
+      upgrade_required: true,
+      detail:
+        typeof candidate.detail === 'string'
+          ? candidate.detail
+          : typeof data.detail === 'string'
+            ? data.detail
+            : 'You have reached the limit allowed by your current subscription plan.',
+    }
+  }
+  return null
+}
+
 export const billingApi = {
   getPlans: (options = {}) =>
     apiClient.get('/api/v1/billing/plans', options).then((r) => r.data),

@@ -17,6 +17,7 @@ from app.models.billing import (
 from app.models.comment_reply_rule import CommentReplyRule
 from app.models.facebook_page import FacebookPage
 from app.models.messenger_reply_rule import MessengerReplyRule
+from app.models.team import WorkspaceMembership
 from app.models.user import User
 from app.services.subscription_service import (
     BillingServiceError,
@@ -37,38 +38,90 @@ METRIC_CONFIG: dict[str, dict[str, str]] = {
         "label": "Comments / Day",
         "period": "daily",
         "http_kind": "quota",  # 429
+        "error_code": "DAILY_COMMENT_LIMIT_REACHED",
     },
     "messenger": {
         "limit_key": "messenger_per_day",
         "label": "Messenger Replies / Day",
         "period": "daily",
         "http_kind": "quota",  # 429
+        "error_code": "DAILY_MESSENGER_LIMIT_REACHED",
     },
     "pages": {
         "limit_key": "pages",
         "label": "Connected Pages",
         "period": "resource",
         "http_kind": "capacity",  # 403
+        "error_code": "PAGE_LIMIT_REACHED",
     },
     "team_members": {
         "limit_key": "team_members",
         "label": "Team Members",
         "period": "resource",
         "http_kind": "capacity",  # 403
+        "error_code": "TEAM_MEMBER_LIMIT_REACHED",
     },
     "automation_rules": {
         "limit_key": "automation_rules",
         "label": "Automation Rules",
         "period": "resource",
         "http_kind": "capacity",  # 403
+        "error_code": "AUTOMATION_LIMIT_REACHED",
     },
     "scheduled_posts": {
         "limit_key": "scheduled_posts_per_month",
         "label": "Scheduled Posts / Month",
         "period": "monthly",
         "http_kind": "quota",  # 429
+        "error_code": "MONTHLY_POST_LIMIT_REACHED",
     },
 }
+
+
+def get_daily_reset_at(now: Optional[datetime] = None) -> str:
+    """Return next midnight in Asia/Dhaka timezone as an ISO-8601 string."""
+    ref = ensure_utc(now) if now is not None else datetime.now(timezone.utc)
+    local_now = ref.astimezone(DHAKA_TZ)
+    next_midnight = datetime(
+        local_now.year,
+        local_now.month,
+        local_now.day,
+        tzinfo=DHAKA_TZ,
+    ) + timedelta(days=1)
+    return next_midnight.isoformat()
+
+
+def get_monthly_reset_at(
+    active_sub: Optional[WorkspaceSubscription] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    """Return next monthly reset timestamp in Asia/Dhaka timezone as ISO-8601."""
+    if active_sub is not None and active_sub.expires_at is not None:
+        return ensure_utc(active_sub.expires_at).astimezone(DHAKA_TZ).isoformat()
+    today = current_business_date(now)
+    if today.month == 12:
+        nxt = date(today.year + 1, 1, 1)
+    else:
+        nxt = date(today.year, today.month + 1, 1)
+    return datetime(nxt.year, nxt.month, nxt.day, tzinfo=DHAKA_TZ).isoformat()
+
+
+def get_metric_reset_at(
+    metric: str,
+    *,
+    active_sub: Optional[WorkspaceSubscription] = None,
+    now: Optional[datetime] = None,
+) -> Optional[str]:
+    """Return ISO Asia/Dhaka reset timestamp for periodic metrics, or None for resources."""
+    cfg = METRIC_CONFIG.get(metric)
+    if cfg is None:
+        return None
+    period = cfg.get("period")
+    if period == "daily":
+        return get_daily_reset_at(now)
+    if period == "monthly":
+        return get_monthly_reset_at(active_sub=active_sub, now=now)
+    return None
 
 
 class SubscriptionLimitExceededError(BillingServiceError):
@@ -81,28 +134,42 @@ class SubscriptionLimitExceededError(BillingServiceError):
         used: int,
         limit: int,
         plan_name: str,
+        reset_at: Optional[str] = None,
     ) -> None:
         self.metric = metric
         self.used = used
         self.limit = limit
         self.remaining = max(0, limit - used) if limit >= 0 else None
         self.plan_name = plan_name
+        self.reset_at = reset_at
         cfg = METRIC_CONFIG.get(metric, {})
-        self.http_status = 429 if cfg.get("http_kind") == "quota" else 403
-        msg = (
-            f"{cfg.get('label', metric)} limit reached for your {plan_name} plan "
-            f"({used}/{limit}). Please upgrade to continue."
-        )
-        super().__init__(msg, code="subscription_limit_exceeded")
+        label = cfg.get("label", metric)
+
+        if limit == 0:
+            self.error_code = "FEATURE_NOT_INCLUDED"
+            self.http_status = 403
+            msg = (
+                f"{label} is not included in your {plan_name} plan. "
+                "Please upgrade to unlock this feature."
+            )
+        else:
+            self.error_code = cfg.get("error_code", "SUBSCRIPTION_LIMIT_REACHED")
+            self.http_status = 429 if cfg.get("http_kind") == "quota" else 403
+            msg = (
+                f"{label} limit reached for your {plan_name} plan "
+                f"({used}/{limit}). Please upgrade to continue."
+            )
+        super().__init__(msg, code=self.error_code)
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "error": "subscription_limit_exceeded",
+            "error": self.error_code,
             "metric": self.metric,
             "used": self.used,
             "limit": self.limit,
             "remaining": self.remaining if self.remaining is not None else 0,
             "plan": self.plan_name,
+            "reset_at": self.reset_at,
             "upgrade_required": True,
             "detail": self.message,
         }
@@ -117,6 +184,7 @@ class LimitCheckResult:
     remaining: Optional[int]
     plan_name: str
     plan_slug: str
+    reset_at: Optional[str] = None
 
 
 def current_business_date(now: Optional[datetime] = None) -> date:
@@ -206,13 +274,30 @@ def get_current_usage(
         return int(count or 0)
 
     if metric == "team_members":
-        count = db.scalar(
-            select(func.count(User.id)).where(
-                User.workspace_id == workspace_id,
-                User.is_active.is_(True),
-            )
+        explicit_active = set(
+            db.scalars(
+                select(WorkspaceMembership.user_id).where(
+                    WorkspaceMembership.workspace_id == workspace_id,
+                    WorkspaceMembership.status == "active",
+                )
+            ).all()
         )
-        return int(count or 0)
+        all_membership_users = set(
+            db.scalars(
+                select(WorkspaceMembership.user_id).where(
+                    WorkspaceMembership.workspace_id == workspace_id,
+                )
+            ).all()
+        )
+        legacy_active = set(
+            db.scalars(
+                select(User.id).where(
+                    User.workspace_id == workspace_id,
+                    User.is_active.is_(True),
+                )
+            ).all()
+        )
+        return len(explicit_active | (legacy_active - all_membership_users))
 
     if metric == "automation_rules":
         comment_rules = db.scalar(
@@ -261,6 +346,7 @@ def check_usage_limit(
 
     limit = get_plan_limit(plan, metric)
     used = get_current_usage(db, workspace_id, metric, now=now, active_sub=active_sub)
+    reset_at = get_metric_reset_at(metric, active_sub=active_sub, now=now)
 
     if limit == -1:
         return LimitCheckResult(
@@ -271,6 +357,7 @@ def check_usage_limit(
             remaining=None,
             plan_name=plan.name,
             plan_slug=plan.slug,
+            reset_at=reset_at,
         )
 
     allowed = limit > 0 and (used + increment) <= limit
@@ -282,6 +369,7 @@ def check_usage_limit(
         remaining=max(0, limit - used),
         plan_name=plan.name,
         plan_slug=plan.slug,
+        reset_at=reset_at,
     )
 
 
@@ -301,6 +389,7 @@ def enforce_usage_limit(
             used=result.used,
             limit=result.limit,
             plan_name=result.plan_name,
+            reset_at=result.reset_at,
         )
     return result
 
@@ -368,13 +457,16 @@ def get_workspace_usage_summary(
     """Return real usage vs plan limits for all 6 billing metrics."""
     plan, active_sub = resolve_effective_plan(db, workspace_id, now=now)
     today = current_business_date(now)
+    daily_reset_at = get_daily_reset_at(now)
 
     metrics_out: list[dict[str, Any]] = []
     for metric_key, cfg in METRIC_CONFIG.items():
         used = get_current_usage(db, workspace_id, metric_key, now=now, active_sub=active_sub)
         limit = get_plan_limit(plan, metric_key) if plan is not None else -1
         unlimited = limit == -1
+        not_included = limit == 0
         remaining = None if unlimited else max(0, limit - used)
+        reset_at = get_metric_reset_at(metric_key, active_sub=active_sub, now=now)
         metrics_out.append(
             {
                 "metric": metric_key,
@@ -384,12 +476,15 @@ def get_workspace_usage_summary(
                 "limit": limit,
                 "remaining": remaining,
                 "unlimited": unlimited,
+                "not_included": not_included,
+                "reset_at": reset_at,
             }
         )
 
     return {
         "timezone": "Asia/Dhaka",
         "usage_date": today.isoformat(),
+        "reset_at": daily_reset_at,
         "plan": (
             {
                 "id": str(plan.id),

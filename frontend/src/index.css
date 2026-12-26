@@ -14,13 +14,31 @@
 
   --text-primary: #fafafa;
   --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
+  --text-muted: #8c8c96;
   --text-inverse: #09090b;
   --text-on-offwhite: #18181b;
 
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);
   --border-focus: rgba(255, 255, 255, 0.36);
+
+  --focus-ring: #fafafa;
+  --chart-series-1: #fafafa;
+  --chart-series-2: #a1a1aa;
+  --chart-series-3: #52525b;
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --overlay-backdrop: rgba(0, 0, 0, 0.65);
+  --meter-warning-pattern: repeating-linear-gradient(
+    45deg,
+    #fafafa,
+    #fafafa 4px,
+    #a1a1aa 4px,
+    #a1a1aa 8px
+  );
+
+  --font-sans: Inter, "Noto Sans Bengali", "Hind Siliguri", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Fira Code", monospace;
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.45);
   --shadow-elevated: 0 10px 30px rgba(0, 0, 0, 0.55);
@@ -39,13 +57,27 @@
 
   --text-primary: #09090b;
   --text-secondary: #52525b;
-  --text-muted: #71717a;
+  --text-muted: #5e5e66;
   --text-inverse: #fafafa;
   --text-on-offwhite: #18181b;
 
   --border-subtle: #e4e4e7;
   --border-strong: #d4d4d8;
   --border-focus: #52525b;
+
+  --focus-ring: #09090b;
+  --chart-series-1: #09090b;
+  --chart-series-2: #52525b;
+  --chart-series-3: #a1a1aa;
+  --chart-grid: #e4e4e7;
+  --overlay-backdrop: rgba(9, 9, 11, 0.45);
+  --meter-warning-pattern: repeating-linear-gradient(
+    45deg,
+    #09090b,
+    #09090b 4px,
+    #52525b 4px,
+    #52525b 8px
+  );
 
   --shadow-card: 0 1px 2px rgba(9, 9, 11, 0.04);
   --shadow-elevated: 0 10px 30px rgba(9, 9, 11, 0.08);
@@ -56,14 +88,18 @@
   body {
     background-color: var(--bg-app);
     color: var(--text-primary);
-    font-family:
-      Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
   * {
     border-color: var(--border-subtle);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 }
 
@@ -112,6 +148,15 @@
 }
 
 .mj-input:focus {
-  outline: none;
   border-color: var(--border-focus);
+}
+
+.mj-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-color: var(--border-focus);
+}
+
+.mj-meter-warning {
+  background-image: var(--meter-warning-pattern);
 }

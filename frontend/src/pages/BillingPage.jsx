@@ -11,13 +11,15 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import EmptyState from '../components/EmptyState'
+import LimitReachedModal from '../components/LimitReachedModal'
 import Modal from '../components/Modal'
 import PageHeader from '../components/PageHeader'
 import StatusBadge from '../components/StatusBadge'
 import { TableSkeleton } from '../components/TableSkeleton'
+import UsageMeter from '../components/UsageMeter'
 import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
-import { billingApi } from '../services/billingApi'
+import { billingApi, extractLimitError } from '../services/billingApi'
 
 function formatBdt(amount) {
   const num = Number(amount ?? 0)
@@ -37,6 +39,7 @@ function formatDate(iso) {
 
 function formatLimit(val) {
   if (val === -1) return 'Unlimited'
+  if (val === 0) return 'Not included'
   if (val === undefined || val === null) return '—'
   return Number(val).toLocaleString()
 }
@@ -48,47 +51,21 @@ function methodLabel(code) {
   return code || '—'
 }
 
-function UsageMeter({ label, period, used, limit, unlimited }) {
-  const pct = unlimited || !limit ? 0 : Math.min(100, Math.round((used / limit) * 100))
-  const remaining = unlimited ? null : Math.max(0, limit - used)
-  return (
-    <div className="space-y-1.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span style={{ color: 'var(--text-secondary)' }}>
-          {label}
-          {period && period !== 'resource' ? ` (${period})` : ''}
-        </span>
-        <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-          {Number(used || 0).toLocaleString()} / {unlimited ? 'Unlimited' : Number(limit).toLocaleString()}
-          {!unlimited && remaining !== null && (
-            <span className="ml-1.5 font-normal" style={{ color: 'var(--text-muted)' }}>
-              ({remaining.toLocaleString()} left)
-            </span>
-          )}
-        </span>
-      </div>
-      <div
-        className="h-2 overflow-hidden rounded-full"
-        style={{ backgroundColor: 'var(--bg-subtle)' }}
-      >
-        <div
-          className="h-full rounded-full transition-all"
-          style={{
-            width: unlimited ? '100%' : `${pct}%`,
-            opacity: unlimited ? 0.25 : 1,
-            backgroundColor: 'var(--bg-inverse)',
-          }}
-        />
-      </div>
-    </div>
-  )
-}
-
 function statusBadgeType(status) {
   if (status === 'active' || status === 'approved') return 'connected'
   if (status === 'pending') return 'pending'
-  if (status === 'rejected' || status === 'expired' || status === 'cancelled') return 'failed'
+  if (status === 'rejected' || status === 'expired' || status === 'cancelled' || status === 'suspended')
+    return 'failed'
   return 'neutral'
+}
+
+function formatApiError(err, fallback) {
+  const detail = err?.response?.data?.detail
+  if (typeof detail === 'string') return detail
+  if (detail && typeof detail === 'object' && typeof detail.detail === 'string') {
+    return detail.detail
+  }
+  return fallback
 }
 
 export default function BillingPage() {
@@ -97,13 +74,16 @@ export default function BillingPage() {
 
   const [notice, setNotice] = useState('')
   const [errorMsg, setErrorMsg] = useState('')
+  const [limitError, setLimitError] = useState(null)
   const [confirmPlan, setConfirmPlan] = useState(null)
+  const [confirmError, setConfirmError] = useState('')
 
   // Manual payment modal state
   const [checkoutPlan, setCheckoutPlan] = useState(null)
   const [selectedMethodCode, setSelectedMethodCode] = useState('')
   const [transactionId, setTransactionId] = useState('')
   const [senderRef, setSenderRef] = useState('')
+  const [paymentError, setPaymentError] = useState('')
   const [paymentSubmittedRef, setPaymentSubmittedRef] = useState(null)
   const [selectedInvoiceId, setSelectedInvoiceId] = useState(null)
 
@@ -175,11 +155,13 @@ export default function BillingPage() {
     mutationFn: (planId) => billingApi.selectPlan(planId),
     onSuccess: (res) => {
       setErrorMsg('')
+      setConfirmError('')
       setConfirmPlan(null)
       invalidateAll()
       if (res?.payment_required && res?.requested_plan) {
         setCheckoutPlan(res.requested_plan)
         setPaymentSubmittedRef(null)
+        setPaymentError('')
         setTransactionId('')
         setSenderRef('')
         const enabledMethods = methodsQuery.data?.items || []
@@ -189,7 +171,15 @@ export default function BillingPage() {
       setNotice(res?.message || 'Subscription updated.')
     },
     onError: (err) => {
-      setErrorMsg(err?.response?.data?.detail || 'Unable to select this plan right now.')
+      const parsed = extractLimitError(err)
+      if (parsed) {
+        setConfirmPlan(null)
+        setLimitError(parsed)
+        return
+      }
+      const msg = formatApiError(err, 'Unable to select this plan right now.')
+      setConfirmError(msg)
+      setErrorMsg(msg)
     },
   })
 
@@ -197,6 +187,7 @@ export default function BillingPage() {
     mutationFn: (payload) => billingApi.submitPayment(payload),
     onSuccess: (res) => {
       setErrorMsg('')
+      setPaymentError('')
       setPaymentSubmittedRef(res?.payment || null)
       setTransactionId('')
       setSenderRef('')
@@ -207,7 +198,14 @@ export default function BillingPage() {
       invalidateAll()
     },
     onError: (err) => {
-      setErrorMsg(err?.response?.data?.detail || 'Unable to submit payment. Check your details.')
+      const parsed = extractLimitError(err)
+      if (parsed) {
+        setLimitError(parsed)
+        return
+      }
+      // Preserve transactionId and senderRef so the user can fix and retry without re-typing.
+      const msg = formatApiError(err, 'Unable to submit payment. Check your details.')
+      setPaymentError(msg)
     },
   })
 
@@ -242,10 +240,12 @@ export default function BillingPage() {
               methodsQuery.refetch()
               paymentsQuery.refetch()
               historyQuery.refetch()
+              invoicesQuery.refetch()
+              renewalQuery.refetch()
             }}
             className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
             Refresh
           </button>
         }
@@ -317,10 +317,10 @@ export default function BillingPage() {
                   />
                 </div>
                 <div>
-                  <h2 className="text-2xl font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  <h2 className="text-2xl font-semibold tabular-nums" style={{ color: 'var(--text-primary)' }}>
                     {activePlan?.name || 'Free'}
                   </h2>
-                  <p className="mt-0.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  <p className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--text-secondary)' }}>
                     {formatBdt(activePlan?.monthly_price ?? 0)} / month · Billing cycle: Monthly (BDT)
                   </p>
                 </div>
@@ -405,6 +405,8 @@ export default function BillingPage() {
                       used={m.used}
                       limit={m.limit}
                       unlimited={m.unlimited}
+                      notIncluded={m.not_included}
+                      resetAt={m.reset_at || (m.period === 'daily' ? usageQuery.data?.reset_at : null)}
                     />
                   ))}
                 </div>
@@ -500,7 +502,10 @@ export default function BillingPage() {
                       <button
                         type="button"
                         disabled={isCurrent || selectPlanMutation.isPending}
-                        onClick={() => setConfirmPlan(plan)}
+                        onClick={() => {
+                          setConfirmError('')
+                          setConfirmPlan(plan)
+                        }}
                         className={`w-full rounded-lg px-3 py-2 text-xs font-medium cursor-pointer disabled:opacity-50 ${
                           isCurrent ? 'mj-btn-secondary' : 'mj-btn-primary'
                         }`}
@@ -514,6 +519,64 @@ export default function BillingPage() {
                     </motion.div>
                   )
                 })}
+              </div>
+            )}
+
+            {/* Full Feature Comparison Table */}
+            {plans.length > 0 && (
+              <div className="mj-surface overflow-x-auto rounded-xl">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr
+                      className="border-b text-[11px] uppercase"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      <th className="whitespace-nowrap px-4 py-2.5 font-semibold">Feature</th>
+                      {plans.map((p) => (
+                        <th
+                          key={p.id}
+                          className="whitespace-nowrap px-4 py-2.5 text-right font-semibold tabular-nums"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          {p.name}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                    {[
+                      { label: 'Monthly Price (BDT)', render: (p) => `${formatBdt(p.monthly_price)}/mo` },
+                      { label: 'Connected Pages', render: (p) => formatLimit(p.limits?.pages) },
+                      { label: 'Comments / Day', render: (p) => formatLimit(p.limits?.comments_per_day) },
+                      { label: 'Messenger / Day', render: (p) => formatLimit(p.limits?.messenger_per_day) },
+                      { label: 'Team Members', render: (p) => formatLimit(p.limits?.team_members) },
+                      { label: 'Scheduled Posts / Month', render: (p) => formatLimit(p.limits?.scheduled_posts_per_month) },
+                      { label: 'Automation Rules', render: (p) => formatLimit(p.limits?.automation_rules) },
+                      { label: 'Reply History', render: (p) => (p.limits?.reply_history_days ? `${formatLimit(p.limits.reply_history_days)} days` : '—') },
+                      { label: 'AI Reply (BYOK)', render: (p) => (p.features?.ai_reply_byok ? 'Included' : 'Not included') },
+                      { label: 'Priority Support / Processing', render: (p) => (p.features?.priority_processing || p.features?.priority_support ? 'Included' : 'Standard') },
+                    ].map((row) => (
+                      <tr key={row.label} className="hover:opacity-95">
+                        <td className="whitespace-nowrap px-4 py-2.5 font-medium" style={{ color: 'var(--text-secondary)' }}>
+                          {row.label}
+                        </td>
+                        {plans.map((p) => (
+                          <td
+                            key={p.id}
+                            className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            {row.render(p)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </section>
@@ -758,10 +821,27 @@ export default function BillingPage() {
       <Modal
         open={Boolean(confirmPlan)}
         title={confirmPlan ? `Confirm ${confirmPlan.name} Plan` : 'Confirm Plan'}
-        onClose={() => setConfirmPlan(null)}
+        onClose={() => {
+          setConfirmError('')
+          setConfirmPlan(null)
+        }}
       >
         {confirmPlan && (
           <div className="space-y-4 text-xs">
+            {confirmError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border px-3 py-2"
+                style={{
+                  backgroundColor: 'var(--bg-offwhite)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-on-offwhite)',
+                }}
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{confirmError}</span>
+              </div>
+            )}
             <p style={{ color: 'var(--text-secondary)' }}>
               {confirmPlan.is_free
                 ? 'Activate the Free monthly plan on your workspace. If you currently have an active paid plan, your paid limits remain intact until expiry.'
@@ -770,7 +850,10 @@ export default function BillingPage() {
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmPlan(null)}
+                onClick={() => {
+                  setConfirmError('')
+                  setConfirmPlan(null)
+                }}
                 className="mj-btn-secondary rounded-lg px-3 py-1.5 font-medium cursor-pointer"
               >
                 Cancel
@@ -799,6 +882,7 @@ export default function BillingPage() {
         onClose={() => {
           setCheckoutPlan(null)
           setPaymentSubmittedRef(null)
+          setPaymentError('')
         }}
       >
         {checkoutPlan && paymentSubmittedRef ? (
@@ -839,9 +923,14 @@ export default function BillingPage() {
             onSubmit={(e) => {
               e.preventDefault()
               if (!selectedMethod) {
-                setErrorMsg('Please select an enabled payment method.')
+                setPaymentError('Please select an enabled payment method.')
                 return
               }
+              if (transactionId.trim().length < 4) {
+                setPaymentError('Transaction ID must be at least 4 characters.')
+                return
+              }
+              setPaymentError('')
               submitPaymentMutation.mutate({
                 plan_id: checkoutPlan.id,
                 payment_method: selectedMethod.method_code,
@@ -850,6 +939,22 @@ export default function BillingPage() {
               })
             }}
           >
+            {paymentError && (
+              <div
+                id="billing-payment-error"
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border px-3 py-2"
+                style={{
+                  backgroundColor: 'var(--bg-offwhite)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-on-offwhite)',
+                }}
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{paymentError}</span>
+              </div>
+            )}
+
             {/* Exact server plan amount */}
             <div className="mj-surface-subtle flex items-center justify-between rounded-lg p-3">
               <div>
@@ -860,7 +965,7 @@ export default function BillingPage() {
               </div>
               <div className="text-right">
                 <p style={{ color: 'var(--text-muted)' }}>Exact Amount</p>
-                <p className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <p className="text-base font-semibold tabular-nums" style={{ color: 'var(--text-primary)' }}>
                   {formatBdt(checkoutPlan.monthly_price)}
                 </p>
               </div>
@@ -919,14 +1024,20 @@ export default function BillingPage() {
                 {/* Step 3 & 4: TrxID & Sender reference */}
                 <div className="space-y-2.5">
                   <div>
-                    <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    <label
+                      htmlFor="billing-trx-id"
+                      className="mb-1 block font-medium"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
                       3. Transaction ID (required)
                     </label>
                     <input
+                      id="billing-trx-id"
                       type="text"
                       required
                       minLength={4}
                       maxLength={128}
+                      aria-describedby={paymentError ? 'billing-payment-error' : undefined}
                       value={transactionId}
                       onChange={(e) => setTransactionId(e.target.value)}
                       placeholder="Enter exact TrxID from payment confirmation"
@@ -934,10 +1045,15 @@ export default function BillingPage() {
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    <label
+                      htmlFor="billing-sender-ref"
+                      className="mb-1 block font-medium"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
                       4. Sender Reference / Mobile (optional)
                     </label>
                     <input
+                      id="billing-sender-ref"
                       type="text"
                       maxLength={128}
                       value={senderRef}
@@ -976,6 +1092,12 @@ export default function BillingPage() {
           </form>
         ) : null}
       </Modal>
+
+      <LimitReachedModal
+        open={Boolean(limitError)}
+        onClose={() => setLimitError(null)}
+        limitError={limitError}
+      />
     </div>
   )
 }

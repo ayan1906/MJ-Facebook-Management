@@ -27,6 +27,7 @@ import ReplySettingsPage from '../pages/ReplySettingsPage'
 import ScheduledPostsPage from '../pages/ScheduledPostsPage'
 import SettingsPage from '../pages/SettingsPage'
 import TasksAssignmentsPage from '../pages/TasksAssignmentsPage'
+import TeamInviteAcceptPage from '../pages/TeamInviteAcceptPage'
 import TeamMembersPage from '../pages/TeamMembersPage'
 import AdminActivityLogsPage from '../pages/admin/AdminActivityLogsPage'
 import AdminAnalyticsPage from '../pages/admin/AdminAnalyticsPage'
@@ -62,6 +63,7 @@ export default function AppRoutes() {
         </Route>
 
         <Route path="/reset-password" element={<ResetPasswordPage />} />
+        <Route path="/team/accept-invite" element={<TeamInviteAcceptPage />} />
 
         {/* Customer Admin Dashboard Routes (all 20 SaaS pages + legacy redirects) */}
         <Route element={<ProtectedRoute />}>

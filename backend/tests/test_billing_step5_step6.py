@@ -208,12 +208,13 @@ def test_usage_limits_zero_exact_unlimited_expired_and_isolation(step56_env):
         with pytest.raises(SubscriptionLimitExceededError) as exc_info:
             enforce_usage_limit(db, ws_a.id, "comments")
         payload = exc_info.value.to_payload()
-        assert payload["error"] == "subscription_limit_exceeded"
+        assert payload["error"] == "DAILY_COMMENT_LIMIT_REACHED"
         assert payload["metric"] == "comments"
         assert payload["used"] == 100
         assert payload["limit"] == 100
         assert payload["remaining"] == 0
         assert payload["plan"] == "Free"
+        assert payload["reset_at"] is not None
         assert payload["upgrade_required"] is True
         assert exc_info.value.http_status == 429
 
@@ -257,6 +258,7 @@ def test_usage_limits_zero_exact_unlimited_expired_and_isolation(step56_env):
             enforce_usage_limit(db, ws_z.id, "pages")
         assert z_exc.value.http_status == 403
         assert z_exc.value.limit == 0
+        assert z_exc.value.to_payload()["error"] == "FEATURE_NOT_INCLUDED"
 
 
 def test_failed_replies_do_not_consume_quota_and_automation_rules_enforced(step56_env, monkeypatch):
@@ -287,7 +289,7 @@ def test_failed_replies_do_not_consume_quota_and_automation_rules_enforced(step5
         headers=headers,
     )
     assert r3.status_code == 403
-    assert r3.json()["detail"]["error"] == "subscription_limit_exceeded"
+    assert r3.json()["detail"]["error"] == "AUTOMATION_LIMIT_REACHED"
     assert r3.json()["detail"]["metric"] == "automation_rules"
 
     # Editing existing rule still allowed!

@@ -723,7 +723,7 @@ def _send_outgoing_message(
         enforce_usage_limit(db, conversation.workspace_id, "messenger", increment=1)
     except SubscriptionLimitExceededError as exc:
         outgoing.delivery_status = "failed"
-        outgoing.error_message = f"[subscription_limit_exceeded] {exc.message}"
+        outgoing.error_message = f"[{exc.error_code}] {exc.message}"
         _record_messenger_reply_log(
             db,
             conversation=conversation,

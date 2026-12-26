@@ -60,21 +60,24 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def add_calendar_months(dt: datetime, months: int) -> datetime:
+    """Advance a timestamp by N calendar months with safe month-end clamping."""
+    if months < 1:
+        raise ValueError("months must be >= 1")
+    utc_dt = ensure_utc(dt)
+    total_months = (utc_dt.month - 1) + months
+    year = utc_dt.year + (total_months // 12)
+    month = (total_months % 12) + 1
+    last_day = calendar.monthrange(year, month)[1]
+    return utc_dt.replace(year=year, month=month, day=min(utc_dt.day, last_day))
+
+
 def add_one_calendar_month(dt: datetime) -> datetime:
     """Advance a timestamp by exactly one calendar month.
 
     Clamps month-end days safely (e.g. Jan 31 -> Feb 28, or Feb 29 on leap years).
     """
-    utc_dt = ensure_utc(dt)
-    if utc_dt.month == 12:
-        year = utc_dt.year + 1
-        month = 1
-    else:
-        year = utc_dt.year
-        month = utc_dt.month + 1
-
-    last_day = calendar.monthrange(year, month)[1]
-    return utc_dt.replace(year=year, month=month, day=min(utc_dt.day, last_day))
+    return add_calendar_months(dt, 1)
 
 
 def calculate_monthly_period(

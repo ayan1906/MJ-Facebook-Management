@@ -19,6 +19,7 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Clock,
+  CreditCard,
   Inbox,
   Megaphone,
   MessageSquare,
@@ -33,10 +34,12 @@ import EmptyState from '../components/EmptyState'
 import StatCard from '../components/StatCard'
 import StatusBadge from '../components/StatusBadge'
 import { TableSkeleton } from '../components/TableSkeleton'
+import UsageMeter from '../components/UsageMeter'
 import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
 import apiClient from '../services/api'
 import { automationApi } from '../services/automationApi'
+import { billingApi } from '../services/billingApi'
 import { TRANSITION_FAST, fadeUpItem, staggerContainer } from '../utils/motion'
 
 const RANGE_OPTIONS = [
@@ -79,6 +82,30 @@ function formatTime(iso) {
   })
 }
 
+function formatDate(iso) {
+  if (!iso) return '—'
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return '—'
+  return dt.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  })
+}
+
+function subBadgeType(status) {
+  if (status === 'active' || status === 'approved') return 'connected'
+  if (status === 'pending' || status === 'free_fallback') return 'pending'
+  if (
+    status === 'rejected' ||
+    status === 'expired' ||
+    status === 'cancelled' ||
+    status === 'suspended'
+  )
+    return 'failed'
+  return 'neutral'
+}
+
 export default function DashboardPage() {
   const { user, appUser, isAuthenticated } = useAuth()
   const [range, setRange] = useState('7d')
@@ -108,6 +135,20 @@ export default function DashboardPage() {
     staleTime: STALE_TIME.SETTINGS,
   })
 
+  const subscriptionQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-subscription'],
+    queryFn: ({ signal }) => billingApi.getSubscription({ signal }),
+    enabled: isAuthenticated,
+    staleTime: STALE_TIME.LIST,
+  })
+
+  const usageQuery = useQuery({
+    queryKey: ['customer', user?.id, 'billing-usage'],
+    queryFn: ({ signal }) => billingApi.getUsage({ signal }),
+    enabled: isAuthenticated,
+    staleTime: STALE_TIME.LIST,
+  })
+
   const displayName =
     appUser?.full_name ||
     user?.user_metadata?.full_name ||
@@ -133,9 +174,13 @@ export default function DashboardPage() {
   const pageVolume = data?.charts?.page_volume || []
   const recentActivity = data?.recent_activity || []
   const announcements = announcementsQuery.data || []
+  const subData = subscriptionQuery.data
+  const activePlan = subData?.plan || usageQuery.data?.plan || null
+  const usageMetrics = usageQuery.data?.metrics || []
 
   const isOffline = dashboardQuery.isError
-  const isSyncing = dashboardQuery.isFetching
+  const isSyncing =
+    dashboardQuery.isFetching || subscriptionQuery.isFetching || usageQuery.isFetching
   const lastUpdated = data?.updated_at
     ? new Date(data.updated_at).toLocaleTimeString(undefined, {
         hour: '2-digit',
@@ -238,7 +283,11 @@ export default function DashboardPage() {
           <button
             type="button"
             disabled={isSyncing}
-            onClick={() => dashboardQuery.refetch()}
+            onClick={() => {
+              dashboardQuery.refetch()
+              subscriptionQuery.refetch()
+              usageQuery.refetch()
+            }}
             aria-label="Refresh dashboard"
             className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
           >
@@ -297,6 +346,135 @@ export default function DashboardPage() {
         <TableSkeleton rows={5} columns={4} />
       ) : (
         <>
+          {/* Current Subscription Snapshot & 6 Live Usage Meters */}
+          <motion.section
+            variants={fadeUpItem}
+            aria-label="Current subscription snapshot"
+            className="mj-surface rounded-xl p-4 sm:p-5"
+          >
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div className="flex flex-col justify-between gap-4 lg:col-span-4">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="inline-flex items-center gap-1.5 text-xs font-medium"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <CreditCard className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Current Subscription</span>
+                    </span>
+                    <StatusBadge
+                      status={subBadgeType(subData?.status)}
+                      label={
+                        subData?.has_subscription
+                          ? subData.status
+                          : activePlan?.slug === 'free'
+                            ? 'Free tier'
+                            : 'Active'
+                      }
+                    />
+                  </div>
+                  <div>
+                    <h2
+                      className="text-xl font-semibold tracking-tight"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {activePlan?.name || (subscriptionQuery.isLoading ? 'Loading...' : 'Free')}
+                    </h2>
+                    <p
+                      className="mt-0.5 text-xs tabular-nums"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      ৳{Number(activePlan?.monthly_price ?? 0).toLocaleString('en-US')} / month
+                      {subData?.expires_at ? ` · Expires ${formatDate(subData.expires_at)}` : ''}
+                      {subData?.remaining_days !== null && subData?.remaining_days !== undefined
+                        ? ` (${subData.remaining_days}d left)`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Link
+                    to="/billing#available-plans"
+                    className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium"
+                  >
+                    <span>Upgrade Plan</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Link>
+                  <Link
+                    to="/billing"
+                    className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium"
+                  >
+                    <span>Billing</span>
+                  </Link>
+                </div>
+              </div>
+
+              <div className="space-y-3 lg:col-span-8">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Plan Usage &amp; Quotas
+                  </h3>
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {usageQuery.data?.timezone || 'Asia/Dhaka'}
+                    {usageQuery.data?.usage_date ? ` · ${usageQuery.data.usage_date}` : ''}
+                  </span>
+                </div>
+
+                {usageQuery.isLoading && !usageQuery.data ? (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {Array.from({ length: 6 }).map((_, i) => (
+                      <div
+                        key={i}
+                        className="h-9 animate-pulse rounded-lg"
+                        style={{ backgroundColor: 'var(--bg-subtle)' }}
+                      />
+                    ))}
+                  </div>
+                ) : usageQuery.isError ? (
+                  <div
+                    className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+                    style={{
+                      backgroundColor: 'var(--bg-offwhite)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-on-offwhite)',
+                    }}
+                    role="alert"
+                  >
+                    <span>Unable to load subscription usage quotas.</span>
+                    <button
+                      type="button"
+                      onClick={() => usageQuery.refetch()}
+                      className="rounded border border-current px-2 py-0.5 text-[11px] cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : usageMetrics.length === 0 ? (
+                  <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    Usage meters will appear once your plan quotas are loaded.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-x-5 gap-y-3 sm:grid-cols-2">
+                    {usageMetrics.slice(0, 6).map((m) => (
+                      <UsageMeter
+                        key={m.metric}
+                        label={m.label}
+                        period={m.period}
+                        used={m.used}
+                        limit={m.limit}
+                        unlimited={m.unlimited}
+                        notIncluded={m.not_included}
+                        resetAt={m.reset_at || (m.period === 'daily' ? usageQuery.data?.reset_at : null)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </motion.section>
+
           {/* 8 Real Overview Metric Cards */}
           <motion.div
             variants={staggerContainer}
@@ -418,20 +596,20 @@ export default function DashboardPage() {
                     >
                       <defs>
                         <linearGradient id="mjCommentsFill" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#a1a1aa" stopOpacity={0.28} />
-                          <stop offset="95%" stopColor="#a1a1aa" stopOpacity={0.02} />
+                          <stop offset="5%" stopColor="var(--chart-series-1)" stopOpacity={0.14} />
+                          <stop offset="95%" stopColor="var(--chart-series-1)" stopOpacity={0.01} />
                         </linearGradient>
                       </defs>
-                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(161, 161, 170, 0.16)" vertical={false} />
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
                       <XAxis
                         dataKey="date"
-                        tick={{ fill: '#71717a', fontSize: 11 }}
+                        tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
                         axisLine={false}
                         tickLine={false}
                       />
                       <YAxis
                         allowDecimals={false}
-                        tick={{ fill: '#71717a', fontSize: 11 }}
+                        tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
                         axisLine={false}
                         tickLine={false}
                       />
@@ -440,7 +618,7 @@ export default function DashboardPage() {
                         type="monotone"
                         dataKey="comments"
                         name="Comments"
-                        stroke="#d4d4d8"
+                        stroke="var(--chart-series-1)"
                         strokeWidth={2}
                         fill="url(#mjCommentsFill)"
                       />
@@ -448,8 +626,9 @@ export default function DashboardPage() {
                         type="monotone"
                         dataKey="replied"
                         name="Replied"
-                        stroke="#71717a"
+                        stroke="var(--chart-series-2)"
                         strokeWidth={1.5}
+                        strokeDasharray="4 4"
                         fill="none"
                       />
                     </AreaChart>
@@ -482,21 +661,21 @@ export default function DashboardPage() {
                       data={replyOutcomes}
                       margin={{ top: 8, right: 8, left: -24, bottom: 0 }}
                     >
-                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(161, 161, 170, 0.16)" vertical={false} />
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
                       <XAxis
                         dataKey="name"
-                        tick={{ fill: '#71717a', fontSize: 11 }}
+                        tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
                         axisLine={false}
                         tickLine={false}
                       />
                       <YAxis
                         allowDecimals={false}
-                        tick={{ fill: '#71717a', fontSize: 11 }}
+                        tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
                         axisLine={false}
                         tickLine={false}
                       />
                       <RechartsTooltip content={<MonoTooltip />} />
-                      <Bar dataKey="value" name="Comments" fill="#d4d4d8" radius={[6, 6, 0, 0]} />
+                      <Bar dataKey="value" name="Comments" fill="var(--chart-series-1)" radius={[6, 6, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>

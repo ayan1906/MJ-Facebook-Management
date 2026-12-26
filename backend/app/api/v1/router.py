@@ -13,7 +13,9 @@ from app.api.v1 import (
     logs,
     messenger,
     pages,
+    scheduled_posts,
     settings,
+    team,
     webhooks,
     workspaces,
 )
@@ -27,11 +29,13 @@ api_v1_router.include_router(dashboard.router)
 api_v1_router.include_router(announcements.router)
 api_v1_router.include_router(workspaces.router)
 api_v1_router.include_router(pages.router)
+api_v1_router.include_router(scheduled_posts.router)
 api_v1_router.include_router(comments.router)
 api_v1_router.include_router(customers.router)
 api_v1_router.include_router(messenger.router)
 api_v1_router.include_router(knowledge.router)
 api_v1_router.include_router(settings.router)
+api_v1_router.include_router(team.router)
 api_v1_router.include_router(logs.router)
 api_v1_router.include_router(ai.router)
 api_v1_router.include_router(webhooks.router)

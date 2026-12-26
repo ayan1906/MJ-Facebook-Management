@@ -21,9 +21,12 @@ from app.models.billing import (
     WorkspaceSubscription,
 )
 from app.models.comment import Comment
+from app.models.comment_reply_rule import CommentReplyRule
 from app.models.facebook_page import FacebookPage
 from app.models.messenger import MessengerMessage
+from app.models.messenger_reply_rule import MessengerReplyRule
 from app.models.reply_log import ReplyLog
+from app.models.team import WorkspaceMembership
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.services.audit_service import record_audit_log
@@ -45,6 +48,7 @@ from app.services.payment_service import (
     update_payment_method,
 )
 from app.services.subscription_service import (
+    add_calendar_months,
     add_one_calendar_month,
     calculate_monthly_period,
     ensure_utc,
@@ -52,6 +56,12 @@ from app.services.subscription_service import (
     get_active_subscription,
     is_free_plan,
     record_subscription_event,
+)
+from app.services.usage_service import (
+    DHAKA_TZ,
+    METRIC_CONFIG,
+    current_business_date,
+    get_plan_limit,
 )
 
 router = APIRouter(prefix="/billing", tags=["admin-billing"])
@@ -321,13 +331,208 @@ def patch_admin_payment_method(
 # =====================================================================
 
 
+SUPPORTED_MANAGE_ACTIONS = (
+    "assign_plan",
+    "upgrade",
+    "downgrade",
+    "activate_complimentary",
+    "extend",
+    "custom_expiry",
+    "suspend",
+    "reactivate",
+    "cancel",
+)
+
+
 class AdminManageSubscriptionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     workspace_id: uuid.UUID
-    action: str = Field(min_length=1, max_length=32)  # activate_complimentary | extend | suspend | cancel
+    action: str = Field(min_length=1, max_length=32)
     plan_id: Optional[uuid.UUID] = None
+    duration_months: Optional[int] = Field(default=None, ge=1, le=36)
+    starts_at: Optional[datetime] = None
+    custom_expires_at: Optional[datetime] = None
+    effective_mode: str = Field(default="immediate", max_length=24)  # immediate | next_cycle
     reason: str = Field(min_length=3, max_length=1000)
+
+
+def _get_suspended_subscription_ids(
+    db: Session,
+    *,
+    now: Optional[datetime] = None,
+) -> set[uuid.UUID]:
+    """Return WorkspaceSubscription IDs whose latest lifecycle event is admin_subscription_suspended."""
+    _ = now
+    cancelled_subs = list(
+        db.scalars(
+            select(WorkspaceSubscription.id).where(WorkspaceSubscription.status == "cancelled")
+        ).all()
+    )
+    if not cancelled_subs:
+        return set()
+    events = list(
+        db.scalars(
+            select(SubscriptionEvent)
+            .where(
+                SubscriptionEvent.subscription_id.in_(cancelled_subs),
+                SubscriptionEvent.event_type.in_(
+                    (
+                        "admin_subscription_suspended",
+                        "admin_subscription_cancelled",
+                        "admin_subscription_reactivated",
+                    )
+                ),
+            )
+            .order_by(SubscriptionEvent.created_at.asc())
+        ).all()
+    )
+    latest_by_sub: dict[uuid.UUID, str] = {}
+    for ev in events:
+        if ev.subscription_id is not None:
+            latest_by_sub[ev.subscription_id] = ev.event_type
+    return {
+        sub_id
+        for sub_id, ev_type in latest_by_sub.items()
+        if ev_type == "admin_subscription_suspended"
+    }
+
+
+def _build_workspace_usage_snapshots(
+    db: Session,
+    ws_ids: set[uuid.UUID],
+    subs_by_ws: dict[uuid.UUID, WorkspaceSubscription],
+    *,
+    now: Optional[datetime] = None,
+) -> dict[uuid.UUID, dict[str, int]]:
+    """Return batched live usage counts for a set of workspaces (zero N+1)."""
+    if not ws_ids:
+        return {}
+
+    today = current_business_date(now)
+
+    # Daily comments & messenger
+    daily_rows = db.execute(
+        select(
+            UsageRecord.workspace_id,
+            UsageRecord.metric,
+            func.coalesce(func.sum(UsageRecord.quantity), 0),
+        )
+        .where(
+            UsageRecord.workspace_id.in_(ws_ids),
+            UsageRecord.metric.in_(("comments", "messenger")),
+            UsageRecord.usage_date == today,
+        )
+        .group_by(UsageRecord.workspace_id, UsageRecord.metric)
+    ).all()
+    comments_by_ws: dict[uuid.UUID, int] = {}
+    messenger_by_ws: dict[uuid.UUID, int] = {}
+    for ws_id, metric, qty in daily_rows:
+        if metric == "comments":
+            comments_by_ws[ws_id] = int(qty or 0)
+        elif metric == "messenger":
+            messenger_by_ws[ws_id] = int(qty or 0)
+
+    # Monthly scheduled_posts per workspace billing cycle
+    month_start = today.replace(day=1)
+    earliest_start = month_start
+    cycle_starts: dict[uuid.UUID, date] = {}
+    for ws_id in ws_ids:
+        sub = subs_by_ws.get(ws_id)
+        if sub is not None and sub.starts_at is not None:
+            cs = ensure_utc(sub.starts_at).astimezone(DHAKA_TZ).date()
+        else:
+            cs = month_start
+        cycle_starts[ws_id] = cs
+        if cs < earliest_start:
+            earliest_start = cs
+
+    post_rows = db.execute(
+        select(
+            UsageRecord.workspace_id,
+            UsageRecord.usage_date,
+            UsageRecord.quantity,
+        ).where(
+            UsageRecord.workspace_id.in_(ws_ids),
+            UsageRecord.metric == "scheduled_posts",
+            UsageRecord.usage_date >= earliest_start,
+            UsageRecord.usage_date <= today,
+        )
+    ).all()
+    posts_by_ws: dict[uuid.UUID, int] = {}
+    for ws_id, u_date, qty in post_rows:
+        if u_date >= cycle_starts[ws_id]:
+            posts_by_ws[ws_id] = posts_by_ws.get(ws_id, 0) + int(qty or 0)
+
+    # Connected pages
+    page_rows = db.execute(
+        select(FacebookPage.workspace_id, func.count(FacebookPage.id))
+        .where(FacebookPage.workspace_id.in_(ws_ids), FacebookPage.is_connected.is_(True))
+        .group_by(FacebookPage.workspace_id)
+    ).all()
+    pages_by_ws = {r[0]: int(r[1]) for r in page_rows}
+
+    # Team members (active explicit WorkspaceMembership rows UNION legacy unmaterialized active Users)
+    membership_rows = db.execute(
+        select(
+            WorkspaceMembership.workspace_id,
+            WorkspaceMembership.user_id,
+            WorkspaceMembership.status,
+        ).where(WorkspaceMembership.workspace_id.in_(ws_ids))
+    ).all()
+    explicit_active_by_ws: dict[uuid.UUID, set[uuid.UUID]] = {}
+    all_member_by_ws: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for ws_id, user_id, m_status in membership_rows:
+        all_member_by_ws.setdefault(ws_id, set()).add(user_id)
+        if m_status == "active":
+            explicit_active_by_ws.setdefault(ws_id, set()).add(user_id)
+
+    legacy_user_rows = db.execute(
+        select(User.workspace_id, User.id).where(
+            User.workspace_id.in_(ws_ids),
+            User.is_active.is_(True),
+        )
+    ).all()
+    legacy_active_by_ws: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for ws_id, user_id in legacy_user_rows:
+        legacy_active_by_ws.setdefault(ws_id, set()).add(user_id)
+
+    team_by_ws = {
+        ws_id: len(
+            explicit_active_by_ws.get(ws_id, set())
+            | (legacy_active_by_ws.get(ws_id, set()) - all_member_by_ws.get(ws_id, set()))
+        )
+        for ws_id in ws_ids
+    }
+
+    # Automation rules (comment + messenger)
+    comment_rule_rows = db.execute(
+        select(CommentReplyRule.workspace_id, func.count(CommentReplyRule.id))
+        .where(CommentReplyRule.workspace_id.in_(ws_ids))
+        .group_by(CommentReplyRule.workspace_id)
+    ).all()
+    messenger_rule_rows = db.execute(
+        select(MessengerReplyRule.workspace_id, func.count(MessengerReplyRule.id))
+        .where(MessengerReplyRule.workspace_id.in_(ws_ids))
+        .group_by(MessengerReplyRule.workspace_id)
+    ).all()
+    rules_by_ws: dict[uuid.UUID, int] = {}
+    for ws_id, cnt in comment_rule_rows:
+        rules_by_ws[ws_id] = rules_by_ws.get(ws_id, 0) + int(cnt)
+    for ws_id, cnt in messenger_rule_rows:
+        rules_by_ws[ws_id] = rules_by_ws.get(ws_id, 0) + int(cnt)
+
+    return {
+        ws_id: {
+            "comments_used": comments_by_ws.get(ws_id, 0),
+            "messenger_used": messenger_by_ws.get(ws_id, 0),
+            "scheduled_posts_used": posts_by_ws.get(ws_id, 0),
+            "connected_pages": pages_by_ws.get(ws_id, 0),
+            "team_members": team_by_ws.get(ws_id, 0),
+            "automation_rules": rules_by_ws.get(ws_id, 0),
+        }
+        for ws_id in ws_ids
+    }
 
 
 @router.get("/plans")
@@ -403,6 +608,16 @@ def get_business_overview(
         )
         or 0
     )
+    suspended_sub_ids = _get_suspended_subscription_ids(db, now=now)
+    active_ws_ids_for_suspended = {s.workspace_id for s in active_subs}
+    suspended_ws_count = 0
+    if suspended_sub_ids:
+        suspended_ws_rows = db.scalars(
+            select(WorkspaceSubscription.workspace_id).where(
+                WorkspaceSubscription.id.in_(suspended_sub_ids)
+            )
+        ).all()
+        suspended_ws_count = len(set(suspended_ws_rows) - active_ws_ids_for_suspended)
 
     slug_counts: dict[str, int] = {"free": 0, "pro": 0, "ultra": 0, "business": 0}
     mrr_dec = Decimal("0.00")
@@ -505,6 +720,63 @@ def get_business_overview(
         )
         or 0
     )
+    all_workspaces = list(db.scalars(select(Workspace)).all())
+    ws_map = {w.id: w for w in all_workspaces}
+    subs_by_ws = {s.workspace_id: s for s in active_subs}
+    free_plan = db.scalar(
+        select(SubscriptionPlan).where(
+            SubscriptionPlan.slug == "free",
+            SubscriptionPlan.is_active.is_(True),
+        )
+    )
+    usage_snapshots = _build_workspace_usage_snapshots(
+        db,
+        set(ws_map.keys()),
+        subs_by_ws,
+        now=now,
+    )
+    team_members_total = sum(snap.get("team_members", 0) for snap in usage_snapshots.values())
+    metric_snapshot_keys = {
+        "comments": "comments_used",
+        "messenger": "messenger_used",
+        "scheduled_posts": "scheduled_posts_used",
+        "pages": "connected_pages",
+        "team_members": "team_members",
+        "automation_rules": "automation_rules",
+    }
+    customers_approaching_limits: list[dict[str, Any]] = []
+    for ws_id, ws_obj in ws_map.items():
+        sub = subs_by_ws.get(ws_id)
+        eff_plan = sub.plan if (sub is not None and sub.plan is not None) else free_plan
+        if eff_plan is None:
+            continue
+        snap = usage_snapshots.get(ws_id, {})
+        for metric_key, snap_key in metric_snapshot_keys.items():
+            limit_val = get_plan_limit(eff_plan, metric_key)
+            if limit_val <= 0:
+                continue
+            used_val = int(snap.get(snap_key, 0))
+            ratio = used_val / limit_val
+            if ratio >= 0.8:
+                customers_approaching_limits.append(
+                    {
+                        "workspace_id": str(ws_id),
+                        "workspace_name": ws_obj.name,
+                        "plan_name": eff_plan.name,
+                        "plan_slug": eff_plan.slug,
+                        "metric": metric_key,
+                        "label": METRIC_CONFIG[metric_key]["label"],
+                        "used": used_val,
+                        "limit": limit_val,
+                        "percent": round(ratio * 100, 1),
+                        "at_limit": used_val >= limit_val,
+                    }
+                )
+    customers_approaching_limits.sort(
+        key=lambda r: (r["percent"], r["used"]),
+        reverse=True,
+    )
+    customers_approaching_limits = customers_approaching_limits[:25]
 
     ws_usage_rows = db.execute(
         select(
@@ -632,6 +904,7 @@ def get_business_overview(
             "ultra_subscribers": slug_counts.get("ultra", 0),
             "business_subscribers": slug_counts.get("business", 0),
             "expired_subscriptions": expired_sub_count,
+            "suspended_subscriptions": suspended_ws_count,
             "pending_payments": pay_counts.get("pending", 0),
             "approved_payments": pay_counts.get("approved", 0),
             "rejected_payments": pay_counts.get("rejected", 0),
@@ -657,6 +930,7 @@ def get_business_overview(
             "total_ai_replies": total_ai_replies,
             "total_automation_executions": total_executions,
             "total_scheduled_posts": total_scheduled_posts,
+            "team_members_total": team_members_total,
             "by_workspace": [
                 {"workspace_id": str(r.id), "workspace": r.name, "total_actions": int(r.total)}
                 for r in ws_usage_rows
@@ -740,6 +1014,7 @@ def get_business_overview(
             ],
             "system_alerts": alerts,
             "queued_renewal_reminders": queued_reminders_count,
+            "customers_approaching_limits": customers_approaching_limits,
         },
     }
 
@@ -777,7 +1052,7 @@ def list_admin_billing_customers(
     ws_ids = {u.workspace_id for u in users}
 
     subs_by_ws: dict[uuid.UUID, WorkspaceSubscription] = {}
-    pages_by_ws: dict[uuid.UUID, int] = {}
+    usage_by_ws: dict[uuid.UUID, dict[str, int]] = {}
     if ws_ids:
         active_subs = list(
             db.scalars(
@@ -791,12 +1066,7 @@ def list_admin_billing_customers(
         )
         for s in active_subs:
             subs_by_ws[s.workspace_id] = s
-        page_rows = db.execute(
-            select(FacebookPage.workspace_id, func.count(FacebookPage.id))
-            .where(FacebookPage.workspace_id.in_(ws_ids), FacebookPage.is_connected.is_(True))
-            .group_by(FacebookPage.workspace_id)
-        ).all()
-        pages_by_ws = {r[0]: int(r[1]) for r in page_rows}
+        usage_by_ws = _build_workspace_usage_snapshots(db, ws_ids, subs_by_ws)
 
     items: list[dict[str, Any]] = []
     for u in users:
@@ -805,6 +1075,17 @@ def list_admin_billing_customers(
         plan_name = sub.plan.name if sub and sub.plan else "Free"
         if plan and plan != "all" and plan_slug != plan.strip().lower():
             continue
+        snap = usage_by_ws.get(
+            u.workspace_id,
+            {
+                "comments_used": 0,
+                "messenger_used": 0,
+                "scheduled_posts_used": 0,
+                "connected_pages": 0,
+                "team_members": 0,
+                "automation_rules": 0,
+            },
+        )
         items.append(
             {
                 "id": str(u.id),
@@ -819,7 +1100,13 @@ def list_admin_billing_customers(
                 "subscription_expires_at": (
                     ensure_utc(sub.expires_at).isoformat() if sub and sub.expires_at else None
                 ),
-                "connected_pages": pages_by_ws.get(u.workspace_id, 0),
+                "comments_used": snap["comments_used"],
+                "messenger_used": snap["messenger_used"],
+                "scheduled_posts_used": snap["scheduled_posts_used"],
+                "connected_pages": snap["connected_pages"],
+                "team_members": snap["team_members"],
+                "automation_rules": snap["automation_rules"],
+                "usage": snap,
                 "created_at": ensure_utc(u.created_at).isoformat(),
             }
         )
@@ -870,6 +1157,23 @@ def list_admin_workspace_subscriptions(
             .limit(page_size)
         ).all()
     )
+    row_ws_ids = {s.workspace_id for s in rows}
+    row_subs_by_ws: dict[uuid.UUID, WorkspaceSubscription] = {}
+    if row_ws_ids:
+        active_for_rows = list(
+            db.scalars(
+                select(WorkspaceSubscription)
+                .options(joinedload(WorkspaceSubscription.plan))
+                .where(
+                    WorkspaceSubscription.workspace_id.in_(row_ws_ids),
+                    WorkspaceSubscription.status == "active",
+                )
+            ).all()
+        )
+        for act in active_for_rows:
+            row_subs_by_ws[act.workspace_id] = act
+    usage_by_ws = _build_workspace_usage_snapshots(db, row_ws_ids, row_subs_by_ws)
+    suspended_sub_ids = _get_suspended_subscription_ids(db)
 
     return {
         "items": [
@@ -881,10 +1185,28 @@ def list_admin_workspace_subscriptions(
                 "plan_slug": s.plan.slug if s.plan else None,
                 "plan_name": s.plan.name if s.plan else None,
                 "status": s.status,
+                "is_suspended": s.id in suspended_sub_ids,
                 "billing_cycle": s.billing_cycle,
                 "starts_at": ensure_utc(s.starts_at).isoformat() if s.starts_at else None,
                 "expires_at": ensure_utc(s.expires_at).isoformat() if s.expires_at else None,
                 "cancelled_at": ensure_utc(s.cancelled_at).isoformat() if s.cancelled_at else None,
+                "comments_used": usage_by_ws.get(s.workspace_id, {}).get("comments_used", 0),
+                "messenger_used": usage_by_ws.get(s.workspace_id, {}).get("messenger_used", 0),
+                "scheduled_posts_used": usage_by_ws.get(s.workspace_id, {}).get("scheduled_posts_used", 0),
+                "connected_pages": usage_by_ws.get(s.workspace_id, {}).get("connected_pages", 0),
+                "team_members": usage_by_ws.get(s.workspace_id, {}).get("team_members", 0),
+                "automation_rules": usage_by_ws.get(s.workspace_id, {}).get("automation_rules", 0),
+                "usage": usage_by_ws.get(
+                    s.workspace_id,
+                    {
+                        "comments_used": 0,
+                        "messenger_used": 0,
+                        "scheduled_posts_used": 0,
+                        "connected_pages": 0,
+                        "team_members": 0,
+                        "automation_rules": 0,
+                    },
+                ),
                 "created_at": ensure_utc(s.created_at).isoformat(),
             }
             for s in rows
@@ -931,16 +1253,27 @@ def manage_workspace_subscription(
     admin_user: User = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Audited Main Admin manual subscription actions.
+    """Audited Main Admin manual subscription lifecycle controls.
 
     Supported actions:
-    - activate_complimentary: explicit audited complimentary override (requires plan_id + reason)
-    - extend: extend current active subscription by one calendar month
-    - suspend / cancel: cancel current active subscription with reason
+    - assign_plan | upgrade | downgrade | activate_complimentary
+    - extend | custom_expiry | suspend | reactivate | cancel
     """
     action = payload.action.strip().lower()
+    effective_mode = (payload.effective_mode or "immediate").strip().lower()
     reason = payload.reason.strip()
     now = datetime.now(timezone.utc)
+
+    if action not in SUPPORTED_MANAGE_ACTIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported action. Use one of: {', '.join(SUPPORTED_MANAGE_ACTIONS)}.",
+        )
+    if effective_mode not in ("immediate", "next_cycle"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="effective_mode must be 'immediate' or 'next_cycle'.",
+        )
     if not reason:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A reason is required.")
 
@@ -951,53 +1284,119 @@ def manage_workspace_subscription(
     active = get_active_subscription(db, ws.id, expire_if_due=True, now=now)
     prev_status = active.status if active else None
     prev_plan = active.plan.slug if active and active.plan else None
+    months = payload.duration_months or 1
 
-    if action == "activate_complimentary":
+    if action in ("assign_plan", "upgrade", "downgrade", "activate_complimentary"):
         if payload.plan_id is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="plan_id is required for activate_complimentary.",
+                detail=f"plan_id is required for {action}.",
             )
         plan = db.scalar(select(SubscriptionPlan).where(SubscriptionPlan.id == payload.plan_id))
         if plan is None or not plan.is_active:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found.")
-        if active is not None:
-            active.status = "cancelled"
-            active.cancelled_at = now
-            db.flush()
-        starts_at, expires_at = calculate_monthly_period(now)
+
+        is_complimentary = action == "activate_complimentary"
+        event_type_map = {
+            "activate_complimentary": "admin_complimentary_activation",
+            "assign_plan": "admin_plan_assigned",
+            "upgrade": "admin_plan_upgraded",
+            "downgrade": "admin_plan_downgraded",
+        }
+        audit_type_map = {
+            "activate_complimentary": "admin_complimentary_subscription",
+            "assign_plan": "admin_assign_plan_subscription",
+            "upgrade": "admin_upgrade_subscription",
+            "downgrade": "admin_downgrade_subscription",
+        }
+
+        schedule_next_cycle = (
+            effective_mode == "next_cycle"
+            and active is not None
+            and active.expires_at is not None
+            and ensure_utc(active.expires_at) > now
+        )
+
+        if schedule_next_cycle:
+            sub_starts_at = ensure_utc(active.expires_at)
+            sub_expires_at = (
+                ensure_utc(payload.custom_expires_at)
+                if payload.custom_expires_at is not None
+                else add_calendar_months(sub_starts_at, months)
+            )
+            if sub_expires_at <= sub_starts_at:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="custom_expires_at must be after the scheduled start date.",
+                )
+            new_status = "pending"
+            resp_status = "scheduled"
+        else:
+            if active is not None:
+                active.status = "cancelled"
+                active.cancelled_at = now
+                db.flush()
+            sub_starts_at = ensure_utc(payload.starts_at) if payload.starts_at is not None else now
+            sub_expires_at = (
+                ensure_utc(payload.custom_expires_at)
+                if payload.custom_expires_at is not None
+                else add_calendar_months(sub_starts_at, months)
+            )
+            if sub_expires_at <= sub_starts_at:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="custom_expires_at must be after starts_at.",
+                )
+            new_status = "active"
+            resp_status = "activated"
+
         new_sub = WorkspaceSubscription(
             workspace_id=ws.id,
             plan_id=plan.id,
-            status="active",
+            status=new_status,
             billing_cycle="monthly",
-            starts_at=starts_at,
-            expires_at=expires_at,
+            starts_at=sub_starts_at,
+            expires_at=sub_expires_at,
         )
         db.add(new_sub)
         db.flush()
+        meta: dict[str, Any] = {
+            "reason": reason,
+            "previous_plan": prev_plan,
+            "new_plan": plan.slug,
+            "duration_months": months,
+            "effective_mode": "next_cycle" if schedule_next_cycle else "immediate",
+            "starts_at": sub_starts_at.isoformat(),
+            "expires_at": sub_expires_at.isoformat(),
+        }
+        if is_complimentary:
+            meta["complimentary"] = True
         record_subscription_event(
             db,
             workspace_id=ws.id,
             subscription_id=new_sub.id,
-            event_type="admin_complimentary_activation",
+            event_type=event_type_map[action],
             previous_status=prev_status,
-            new_status="active",
+            new_status=new_status,
             actor_id=admin_user.id,
-            metadata={"reason": reason, "previous_plan": prev_plan, "new_plan": plan.slug, "complimentary": True},
+            metadata=meta,
         )
         record_audit_log(
             db,
             admin_user_id=admin_user.id,
-            action_type="admin_complimentary_subscription",
+            action_type=audit_type_map[action],
             target_type="workspace_subscription",
             target_id=str(new_sub.id),
-            metadata={"workspace_id": str(ws.id), "reason": reason, "previous_plan": prev_plan, "new_plan": plan.slug},
+            metadata={"workspace_id": str(ws.id), **meta},
         )
         db.commit()
         db.refresh(new_sub)
         new_sub.plan = plan
-        return {"status": "activated", "subscription": _serialize_admin_subscription(new_sub)}
+        return {
+            "status": resp_status,
+            "effective_mode": meta["effective_mode"],
+            "subscription": _serialize_admin_subscription(new_sub),
+        }
 
     if action == "extend":
         if active is None:
@@ -1005,9 +1404,19 @@ def manage_workspace_subscription(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No active subscription found to extend.",
             )
-        base_end = ensure_utc(active.expires_at) if active.expires_at and ensure_utc(active.expires_at) > now else now
-        new_end = add_one_calendar_month(base_end)
+        base_end = (
+            ensure_utc(active.expires_at)
+            if active.expires_at and ensure_utc(active.expires_at) > now
+            else now
+        )
+        new_end = add_calendar_months(base_end, months)
         active.expires_at = new_end
+        meta = {
+            "reason": reason,
+            "plan": prev_plan,
+            "duration_months": months,
+            "new_expires_at": new_end.isoformat(),
+        }
         record_subscription_event(
             db,
             workspace_id=ws.id,
@@ -1016,7 +1425,7 @@ def manage_workspace_subscription(
             previous_status="active",
             new_status="active",
             actor_id=admin_user.id,
-            metadata={"reason": reason, "plan": prev_plan, "new_expires_at": new_end.isoformat()},
+            metadata=meta,
         )
         record_audit_log(
             db,
@@ -1024,28 +1433,159 @@ def manage_workspace_subscription(
             action_type="admin_extend_subscription",
             target_type="workspace_subscription",
             target_id=str(active.id),
-            metadata={"workspace_id": str(ws.id), "reason": reason, "new_expires_at": new_end.isoformat()},
+            metadata={"workspace_id": str(ws.id), **meta},
         )
         db.commit()
         return {"status": "extended", "subscription": _serialize_admin_subscription(active)}
+
+    if action == "custom_expiry":
+        if active is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No active subscription found to update expiry.",
+            )
+        if payload.custom_expires_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="custom_expires_at is required for custom_expiry.",
+            )
+        new_end = ensure_utc(payload.custom_expires_at)
+        ref_start = ensure_utc(active.starts_at) if active.starts_at else now
+        if new_end <= ref_start:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="custom_expires_at must be after the subscription start date.",
+            )
+        prev_end = ensure_utc(active.expires_at).isoformat() if active.expires_at else None
+        active.expires_at = new_end
+        meta = {
+            "reason": reason,
+            "plan": prev_plan,
+            "previous_expires_at": prev_end,
+            "new_expires_at": new_end.isoformat(),
+        }
+        record_subscription_event(
+            db,
+            workspace_id=ws.id,
+            subscription_id=active.id,
+            event_type="admin_subscription_custom_expiry",
+            previous_status="active",
+            new_status="active",
+            actor_id=admin_user.id,
+            metadata=meta,
+        )
+        record_audit_log(
+            db,
+            admin_user_id=admin_user.id,
+            action_type="admin_custom_expiry_subscription",
+            target_type="workspace_subscription",
+            target_id=str(active.id),
+            metadata={"workspace_id": str(ws.id), **meta},
+        )
+        db.commit()
+        return {"status": "updated", "subscription": _serialize_admin_subscription(active)}
+
+    if action == "reactivate":
+        if active is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Workspace already has an active subscription.",
+            )
+        latest_sub = db.scalar(
+            select(WorkspaceSubscription)
+            .options(joinedload(WorkspaceSubscription.plan))
+            .where(WorkspaceSubscription.workspace_id == ws.id)
+            .order_by(WorkspaceSubscription.created_at.desc())
+            .limit(1)
+        )
+        target_plan: Optional[SubscriptionPlan] = None
+        if payload.plan_id is not None:
+            target_plan = db.scalar(select(SubscriptionPlan).where(SubscriptionPlan.id == payload.plan_id))
+        elif latest_sub is not None and latest_sub.plan is not None:
+            target_plan = latest_sub.plan
+        if target_plan is None or not target_plan.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No eligible plan found to reactivate. Specify plan_id.",
+            )
+        sub_starts_at = ensure_utc(payload.starts_at) if payload.starts_at is not None else now
+        sub_expires_at = (
+            ensure_utc(payload.custom_expires_at)
+            if payload.custom_expires_at is not None
+            else add_calendar_months(sub_starts_at, months)
+        )
+        if sub_expires_at <= sub_starts_at:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="custom_expires_at must be after starts_at.",
+            )
+        reactivated = WorkspaceSubscription(
+            workspace_id=ws.id,
+            plan_id=target_plan.id,
+            status="active",
+            billing_cycle="monthly",
+            starts_at=sub_starts_at,
+            expires_at=sub_expires_at,
+        )
+        db.add(reactivated)
+        db.flush()
+        meta = {
+            "reason": reason,
+            "previous_subscription_id": str(latest_sub.id) if latest_sub else None,
+            "previous_status": latest_sub.status if latest_sub else None,
+            "new_plan": target_plan.slug,
+            "duration_months": months,
+            "starts_at": sub_starts_at.isoformat(),
+            "expires_at": sub_expires_at.isoformat(),
+        }
+        record_subscription_event(
+            db,
+            workspace_id=ws.id,
+            subscription_id=reactivated.id,
+            event_type="admin_subscription_reactivated",
+            previous_status=latest_sub.status if latest_sub else None,
+            new_status="active",
+            actor_id=admin_user.id,
+            metadata=meta,
+        )
+        record_audit_log(
+            db,
+            admin_user_id=admin_user.id,
+            action_type="admin_reactivate_subscription",
+            target_type="workspace_subscription",
+            target_id=str(reactivated.id),
+            metadata={"workspace_id": str(ws.id), **meta},
+        )
+        db.commit()
+        db.refresh(reactivated)
+        reactivated.plan = target_plan
+        return {"status": "reactivated", "subscription": _serialize_admin_subscription(reactivated)}
 
     if action in ("suspend", "cancel"):
         if active is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="No active subscription found to cancel.",
+                detail=f"No active subscription found to {action}.",
             )
         active.status = "cancelled"
         active.cancelled_at = now
+        ev_type = (
+            "admin_subscription_suspended"
+            if action == "suspend"
+            else "admin_subscription_cancelled"
+        )
+        meta = {"reason": reason, "plan": prev_plan}
+        if action == "suspend":
+            meta["suspended"] = True
         record_subscription_event(
             db,
             workspace_id=ws.id,
             subscription_id=active.id,
-            event_type=f"admin_subscription_{action}led" if action == "cancel" else "admin_subscription_suspended",
+            event_type=ev_type,
             previous_status=prev_status,
             new_status="cancelled",
             actor_id=admin_user.id,
-            metadata={"reason": reason, "plan": prev_plan},
+            metadata=meta,
         )
         record_audit_log(
             db,
@@ -1053,14 +1593,17 @@ def manage_workspace_subscription(
             action_type=f"admin_{action}_subscription",
             target_type="workspace_subscription",
             target_id=str(active.id),
-            metadata={"workspace_id": str(ws.id), "reason": reason, "previous_plan": prev_plan},
+            metadata={"workspace_id": str(ws.id), **meta},
         )
         db.commit()
-        return {"status": "cancelled", "subscription": _serialize_admin_subscription(active)}
+        return {
+            "status": "suspended" if action == "suspend" else "cancelled",
+            "subscription": _serialize_admin_subscription(active),
+        }
 
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
-        detail="Unsupported action. Use activate_complimentary, extend, suspend, or cancel.",
+        detail=f"Unsupported action. Use one of: {', '.join(SUPPORTED_MANAGE_ACTIONS)}.",
     )
 
 

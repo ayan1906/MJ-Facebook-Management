@@ -23,7 +23,9 @@ from app.models.plan import Plan
 from app.models.platform_setting import PlatformSetting
 from app.models.reply_log import ReplyLog
 from app.models.reply_setting import ReplySetting
+from app.models.scheduled_post import ScheduledPost
 from app.models.subscription import Subscription
+from app.models.team import WorkspaceInvitation, WorkspaceMembership
 from app.models.usage_event import UsageEvent
 from app.models.user import User
 from app.models.webhook_event import MetaWebhookEvent
@@ -59,4 +61,7 @@ __all__ = [
     "SubscriptionEvent",
     "Invoice",
     "RenewalReminder",
+    "ScheduledPost",
+    "WorkspaceMembership",
+    "WorkspaceInvitation",
 ]

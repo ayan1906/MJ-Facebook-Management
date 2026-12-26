@@ -543,7 +543,7 @@ def _send_reply_for_comment(
     except SubscriptionLimitExceededError as exc:
         comment.reply_status = "skipped"
         comment.reply_mode = mode
-        comment.error_message = f"[subscription_limit_exceeded] {exc.message}"
+        comment.error_message = f"[{exc.error_code}] {exc.message}"
         comment.processed_at = now
         _record_reply_log(
             db,
