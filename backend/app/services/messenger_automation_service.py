@@ -967,6 +967,8 @@ def process_messenger_event(
             reply_setting=reply_setting,
             context_messages=context_messages,
             max_output_tokens=DEFAULT_MESSENGER_MAX_OUTPUT_TOKENS,
+            page_name=page.name,
+            page_category=page.category,
         )
         if not ai_res.ok or not ai_res.text:
             _record_messenger_ai_failure(

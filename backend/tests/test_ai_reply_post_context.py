@@ -231,3 +231,140 @@ def test_auto_reply_does_not_fetch_post_context(post_ctx_db, monkeypatch):
             enrich_from_meta=True,
         )
         assert c.reply_status == "replied"
+
+
+def test_multipage_default_system_prompt_messenger_context_and_1k_tokens(post_ctx_db, monkeypatch):
+    from datetime import timedelta
+    from app.models.messenger import MessengerConversation, MessengerMessage
+    from app.services import messenger_automation_service
+
+    adapter = _CaptureAdapter("Vai, red ta L size e ache ekhono.")
+    monkeypatch.setattr(ai_reply_service, "get_provider_adapter", lambda _: adapter)
+    monkeypatch.setattr(
+        messenger_automation_service,
+        "send_messenger_message",
+        lambda pid, tok, psid, txt: {"message_id": f"m_{uuid.uuid4().hex[:6]}"},
+    )
+    monkeypatch.setattr(
+        comment_automation_service,
+        "reply_to_comment",
+        lambda cid, tok, txt: {"id": f"r_{cid}"},
+    )
+
+    with post_ctx_db() as db:
+        ws, page1 = _seed(db, comment_mode="ai_reply")
+        page1.name = "MJ Fashion"
+        page1.category = "Clothing Store"
+        setting = db.query(ReplySetting).filter_by(workspace_id=ws.id).one()
+        setting.messenger_reply_mode = "ai_reply"
+        setting.messenger_ai_instruction = "Always answer in natural Bangla."
+
+        perms = [
+            "pages_show_list",
+            "pages_read_engagement",
+            "pages_read_user_content",
+            "pages_manage_engagement",
+            "pages_manage_metadata",
+            "pages_messaging",
+        ]
+        page1.granted_permissions = json.dumps(perms)
+        page1.webhook_subscribed_fields = json.dumps(["feed", "messages"])
+        page1.messenger_automation_enabled = True
+
+        page2 = FacebookPage(
+            workspace_id=ws.id,
+            fb_page_id="pg_ctx_2",
+            name="Tech Hub BD",
+            category="Electronics Store",
+            is_connected=True,
+            connection_status="connected",
+            token_is_valid=True,
+            encrypted_page_access_token=encrypt_token("EAAG_FAKE_CTX2"),
+            granted_permissions=json.dumps(perms),
+            webhook_subscribed=True,
+            webhook_subscribed_fields=json.dumps(["feed", "messages"]),
+            automation_enabled=True,
+            messenger_automation_enabled=True,
+        )
+        db.add(page2)
+        db.flush()
+
+        # Seed prior Messenger conversation turns on page1
+        now = datetime.now(timezone.utc)
+        conv = MessengerConversation(
+            workspace_id=ws.id,
+            facebook_page_id=page1.id,
+            fb_thread_id="pg_ctx_1:psid_mp",
+            psid="psid_mp",
+            customer_name="Rana",
+            last_customer_message_at=now,
+        )
+        db.add(conv)
+        db.flush()
+        db.add_all([
+            MessengerMessage(
+                workspace_id=ws.id,
+                facebook_page_id=page1.id,
+                conversation_id=conv.id,
+                sender_type="customer",
+                body="Red hoodie ache?",
+                reply_mode="incoming",
+                delivery_status="received",
+                event_timestamp=now - timedelta(minutes=2),
+            ),
+            MessengerMessage(
+                workspace_id=ws.id,
+                facebook_page_id=page1.id,
+                conversation_id=conv.id,
+                sender_type="bot",
+                body="Ji bhai, red hoodie ache! Kon size lagbe?",
+                reply_mode="ai_reply",
+                delivery_status="sent",
+                event_timestamp=now - timedelta(minutes=1),
+            ),
+        ])
+        db.commit()
+
+        # Messenger AI on MJ Fashion sees prior messages + exact Page name + 1000 tokens
+        messenger_automation_service.process_messenger_event(
+            db,
+            {
+                "fb_page_id": page1.fb_page_id,
+                "verb": "message",
+                "psid": "psid_mp",
+                "meta_message_id": "mid_mp_new",
+                "message_type": "text",
+                "text": "L size lagbe",
+                "event_timestamp": now,
+            },
+            enrich_profile=False,
+        )
+        m_call = adapter.calls[-1]
+        assert m_call["max_output_tokens"] == 1000
+        assert "MJ Fashion" in m_call["system_instruction"]
+        assert "Clothing Store" in m_call["system_instruction"]
+        assert "Always answer in natural Bangla." in m_call["system_instruction"]
+        assert "Tech Hub BD" not in m_call["system_instruction"]
+        assert any("Red hoodie ache?" in t["content"] for t in m_call["context_messages"])
+        assert any("Kon size lagbe?" in t["content"] for t in m_call["context_messages"])
+
+        # Comment AI on Tech Hub BD gets Tech Hub BD identity + 1000 tokens
+        comment_automation_service.process_comment_event(
+            db,
+            {
+                "fb_page_id": page2.fb_page_id,
+                "fb_comment_id": "c_techhub_1",
+                "fb_post_id": "p_laptop",
+                "post_text": "HP EliteBook 840 G5 - 28,500 BDT",
+                "verb": "add",
+                "sender_id": "u_tech",
+                "sender_name": "Nabil",
+                "message": "price?",
+            },
+            enrich_from_meta=False,
+        )
+        c_call = adapter.calls[-1]
+        assert c_call["max_output_tokens"] == 1000
+        assert "Tech Hub BD" in c_call["system_instruction"]
+        assert "Electronics Store" in c_call["system_instruction"]
+        assert "MJ Fashion" not in c_call["system_instruction"]

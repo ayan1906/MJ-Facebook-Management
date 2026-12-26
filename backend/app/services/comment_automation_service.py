@@ -654,6 +654,8 @@ def process_comment_event(
                 parent_comment_text=parent_comment_text,
             ),
             max_output_tokens=DEFAULT_COMMENT_MAX_OUTPUT_TOKENS,
+            page_name=page.name,
+            page_category=page.category,
         )
         comment.ai_provider = ai_res.provider
         comment.ai_model = ai_res.model

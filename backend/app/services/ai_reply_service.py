@@ -26,9 +26,40 @@ ALLOWED_REPLY_MODES: tuple[str, ...] = ("ai_reply", "auto_reply", "manual")
 ALLOWED_CHANNELS: tuple[str, ...] = ("comment", "messenger")
 
 MAX_AI_REPLY_CHARS = 2000
-DEFAULT_COMMENT_MAX_OUTPUT_TOKENS = 220
-DEFAULT_MESSENGER_MAX_OUTPUT_TOKENS = 300
-MESSENGER_CONTEXT_LIMIT = 8
+DEFAULT_COMMENT_MAX_OUTPUT_TOKENS = 1000
+DEFAULT_MESSENGER_MAX_OUTPUT_TOKENS = 1000
+MESSENGER_CONTEXT_LIMIT = 12
+
+
+def build_default_system_prompt(
+    *,
+    channel: str,
+    page_name: str,
+    page_category: str | None = None,
+    custom_instruction: str | None = None,
+) -> str:
+    """Build a multi-page aware default system prompt combined with custom workspace instructions."""
+    clean_name = " ".join((page_name or "").split()).strip()[:120]
+    clean_cat = " ".join((page_category or "").split()).strip()[:80]
+    cat_suffix = f" ({clean_cat})" if clean_cat else ""
+
+    channel_label = "Facebook post comments" if channel == "comment" else "Facebook Messenger"
+    length_guidance = (
+        "Keep replies short and natural (1-2 casual sentences) like a real admin replying to a comment."
+        if channel == "comment"
+        else "Keep replies short, natural, and clear (1-3 sentences). Use the previous conversation messages to stay in context and never repeat yourself."
+    )
+
+    base = (
+        f'You are a real, friendly human admin managing the Facebook Page "{clean_name}"{cat_suffix}. '
+        f'Reply in {channel_label} strictly on behalf of "{clean_name}" — '
+        "never confuse it with any other Page, never mention being an AI or a page management system, "
+        f"and never invent unstated prices, stock, or policies. {length_guidance}"
+    )
+    custom = (custom_instruction or "").strip()
+    if not custom:
+        return base
+    return f"{base}\n\nAdditional Page instructions:\n{custom}"[:4000]
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +196,8 @@ def generate_ai_reply_for_channel(
     reply_setting: ReplySetting | None = None,
     context_messages: list[dict[str, str]] | None = None,
     max_output_tokens: int | None = None,
+    page_name: str | None = None,
+    page_category: str | None = None,
 ) -> AIReplyResult:
     """Generate a workspace-scoped AI reply for a Comment or Messenger event.
 
@@ -266,10 +299,20 @@ def generate_ai_reply_for_channel(
             error_message="Stored AI API key could not be decrypted.",
         )
 
-    instruction = (
+    custom_instruction = (
         setting.comment_ai_instruction
         if channel_key == "comment"
         else setting.messenger_ai_instruction
+    )
+    instruction = (
+        build_default_system_prompt(
+            channel=channel_key,
+            page_name=page_name,
+            page_category=page_category,
+            custom_instruction=custom_instruction,
+        )
+        if page_name and page_name.strip()
+        else custom_instruction
     )
     token_limit = (
         max_output_tokens
