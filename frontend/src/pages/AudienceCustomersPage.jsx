@@ -74,9 +74,10 @@ export default function AudienceCustomersPage() {
     queryKey: ['customer', user?.id, 'customers', queryParams],
     queryFn: ({ signal }) => customersApi.listCustomers(queryParams, { signal }),
     enabled: Boolean(user?.id),
-    staleTime: STALE_TIME.REALTIME,
-    refetchInterval: 20_000,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
     refetchIntervalInBackground: false,
+    refetchOnReconnect: true,
     placeholderData: keepPreviousData,
   })
 
@@ -272,6 +273,10 @@ export default function AudienceCustomersPage() {
         subtitle="Automatically captured phone numbers, emails, and delivery addresses from Messenger and Comments."
         action={
           <div className="flex items-center gap-2">
+            <StatusBadge
+              status={customersQuery.isError ? 'failed' : 'connected'}
+              label={customersQuery.isError ? 'Reconnecting' : 'Live · 5s'}
+            />
             <button
               type="button"
               disabled={exporting || total === 0}
