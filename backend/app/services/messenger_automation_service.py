@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import threading
 from typing import Any
 import uuid
 
@@ -1337,34 +1338,42 @@ def sync_messenger_for_page(
     return summary
 
 
+_messenger_sync_lock = threading.Lock()
+
+
 def run_periodic_messenger_sync() -> int:
     """Poll connected Pages for real new Messenger conversations when webhooks are unavailable."""
     settings = get_settings()
     if not settings.is_meta_oauth_configured or SessionLocal is None:
         return 0
+    if not _messenger_sync_lock.acquire(blocking=False):
+        return 0
 
     total_new = 0
-    with SessionLocal() as db:
-        pages = db.scalars(
-            select(FacebookPage).where(
-                FacebookPage.is_connected.is_(True),
-                FacebookPage.connection_status == "connected",
-                FacebookPage.token_is_valid.is_not(False),
-                FacebookPage.encrypted_page_access_token.is_not(None),
-            )
-        ).all()
-
-        for page in pages:
-            try:
-                res = sync_messenger_for_page(
-                    db,
-                    page,
-                    conv_limit=settings.meta_messenger_sync_conv_limit,
-                    message_limit=settings.meta_messenger_sync_message_limit,
+    try:
+        with SessionLocal() as db:
+            pages = db.scalars(
+                select(FacebookPage).where(
+                    FacebookPage.is_connected.is_(True),
+                    FacebookPage.connection_status == "connected",
+                    FacebookPage.token_is_valid.is_not(False),
+                    FacebookPage.encrypted_page_access_token.is_not(None),
                 )
-                total_new += int(res.get("new_messages") or 0)
-            except Exception:
-                logger.exception("Unexpected error during Messenger sync for page %s", page.id)
+            ).all()
+
+            for page in pages:
+                try:
+                    res = sync_messenger_for_page(
+                        db,
+                        page,
+                        conv_limit=settings.meta_messenger_sync_conv_limit,
+                        message_limit=settings.meta_messenger_sync_message_limit,
+                    )
+                    total_new += int(res.get("new_messages") or 0)
+                except Exception:
+                    logger.exception("Unexpected error during Messenger sync for page %s", page.id)
+    finally:
+        _messenger_sync_lock.release()
 
     return total_new
 
@@ -1373,9 +1382,9 @@ async def messenger_sync_monitor_loop(stop_event) -> None:
     """Lightweight asyncio loop syncing real Messenger messages periodically."""
     import asyncio
 
-    interval = max(15, get_settings().meta_messenger_sync_interval_seconds)
+    interval = max(5, get_settings().meta_messenger_sync_interval_seconds)
     try:
-        await asyncio.wait_for(stop_event.wait(), timeout=15)
+        await asyncio.wait_for(stop_event.wait(), timeout=5)
     except asyncio.TimeoutError:
         pass
 

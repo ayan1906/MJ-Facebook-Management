@@ -22,6 +22,19 @@ _REAUTH_SUBCODES = {458, 459, 460, 463, 464, 467, 490}
 _PERMISSION_ERROR_CODES = {10, 200, 294}
 _MESSAGING_WINDOW_SUBCODES = {2018278, 2018276, 2018109}
 
+_shared_http_client: httpx.Client | None = None
+
+
+def _get_shared_http_client() -> httpx.Client:
+    """Reuse a keep-alive HTTP client to avoid repeated TLS handshakes to graph.facebook.com."""
+    global _shared_http_client
+    if _shared_http_client is None or _shared_http_client.is_closed:
+        _shared_http_client = httpx.Client(
+            timeout=httpx.Timeout(12.0, connect=4.0),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+    return _shared_http_client
+
 
 class MetaGraphError(RuntimeError):
     """Safe Meta Graph API error that never exposes access tokens or app secrets."""
@@ -100,8 +113,7 @@ def _get_json_with_retry(
     last_error: MetaGraphError | None = None
     for attempt in range(retries + 1):
         try:
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.get(url, params=params)
+            resp = _get_shared_http_client().get(url, params=params)
         except httpx.HTTPError as exc:
             last_error = MetaGraphError(
                 "Meta service is temporarily unreachable.",
@@ -484,12 +496,11 @@ def reply_to_comment(
 
     url = f"{_graph_base_url()}/{fb_comment_id}/comments"
     try:
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post(
-                url,
-                params={"access_token": page_access_token},
-                json={"message": message.strip()},
-            )
+        resp = _get_shared_http_client().post(
+            url,
+            params={"access_token": page_access_token},
+            json={"message": message.strip()},
+        )
     except httpx.HTTPError as exc:
         raise MetaGraphError(
             "Temporary network error while sending reply to Meta.",
@@ -524,12 +535,11 @@ def send_messenger_message(
         "message": {"text": cleaned},
     }
     try:
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post(
-                url,
-                params={"access_token": page_access_token},
-                json=payload,
-            )
+        resp = _get_shared_http_client().post(
+            url,
+            params={"access_token": page_access_token},
+            json=payload,
+        )
     except httpx.HTTPError as exc:
         raise MetaGraphError(
             "Temporary network error while sending Messenger reply to Meta.",

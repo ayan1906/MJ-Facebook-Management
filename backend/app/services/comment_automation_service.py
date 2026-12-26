@@ -956,7 +956,7 @@ async def comment_sync_monitor_loop(stop_event) -> None:
     """Lightweight asyncio loop syncing real Facebook comments periodically."""
     import asyncio
 
-    interval = max(30, get_settings().meta_comment_sync_interval_seconds)
+    interval = max(10, get_settings().meta_comment_sync_interval_seconds)
     # Short startup delay so server binds port cleanly before first outbound Graph call
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=10)

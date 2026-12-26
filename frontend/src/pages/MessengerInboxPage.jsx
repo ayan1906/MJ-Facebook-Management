@@ -74,8 +74,8 @@ export default function MessengerInboxPage() {
   const listQuery = useQuery({
     queryKey: ['customer', user?.id, 'messenger-conversations', listParams],
     queryFn: ({ signal }) => messengerApi.listConversations(listParams, { signal }),
-    staleTime: 10_000,
-    refetchInterval: 10_000,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
     refetchIntervalInBackground: false,
     refetchOnReconnect: true,
     placeholderData: keepPreviousData,
@@ -89,8 +89,8 @@ export default function MessengerInboxPage() {
     queryKey: ['customer', user?.id, 'messenger-conversation', activeId],
     queryFn: ({ signal }) => messengerApi.getConversation(activeId, { signal }),
     enabled: Boolean(activeId),
-    staleTime: 10_000,
-    refetchInterval: 10_000,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
     refetchIntervalInBackground: false,
     refetchOnReconnect: true,
   })
