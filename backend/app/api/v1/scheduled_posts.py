@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 import uuid
 
@@ -7,8 +7,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.encryption import decrypt_token
+from app.core.permissions import (
+    ROLE_ADMIN,
+    ROLE_MODERATOR,
+    ROLE_OWNER,
+    WorkspaceRoleContext,
+    require_workspace_role,
+)
 from app.core.security import get_current_user
 from app.database.session import get_db
+from app.integrations.meta_graph import MetaGraphError, publish_facebook_page_post
 from app.models.facebook_page import FacebookPage
 from app.models.scheduled_post import SCHEDULED_POST_STATUSES, ScheduledPost
 from app.models.user import User
@@ -23,6 +32,7 @@ from app.services.usage_service import (
 router = APIRouter(prefix="/scheduled-posts", tags=["scheduled-posts"])
 
 CREATE_ALLOWED_STATUSES = ("draft", "scheduled")
+require_post_editor = require_workspace_role(ROLE_OWNER, ROLE_ADMIN, ROLE_MODERATOR)
 
 
 class ScheduledPostCreate(BaseModel):
@@ -45,6 +55,49 @@ class ScheduledPostUpdate(BaseModel):
     facebook_page_id: Optional[uuid.UUID] = None
     scheduled_for: Optional[datetime] = None
     status: Optional[str] = Field(default=None, max_length=24)
+
+
+class PublishNowRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    facebook_page_id: uuid.UUID
+    title: Optional[str] = Field(default=None, max_length=160)
+    content: str = Field(default="", max_length=5000)
+    media_url: Optional[str] = Field(default=None, max_length=500)
+    link_url: Optional[str] = Field(default=None, max_length=500)
+
+
+def _validate_page_for_publish(page: FacebookPage) -> str:
+    """Validate that a connected Page can publish posts and return its decrypted token."""
+    if not page.is_connected or page.connection_status == "disconnected":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Selected Facebook Page is disconnected. Ask the workspace owner to reconnect it.",
+        )
+    if page.token_is_valid is False:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Facebook Page token is invalid or expired. Ask the workspace owner to reconnect it.",
+        )
+    if not page.encrypted_page_access_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No Page access token stored for this Facebook Page.",
+        )
+    if page.granted_permissions and page.granted_permissions.strip():
+        perms = {p.strip() for p in page.granted_permissions.split(",") if p.strip()}
+        if "pages_manage_posts" not in perms:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This Facebook Page is missing the 'pages_manage_posts' permission. Ask the workspace owner to reconnect the Page to enable posting.",
+            )
+    try:
+        return decrypt_token(page.encrypted_page_access_token)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to decrypt the stored Facebook Page access token.",
+        ) from exc
 
 
 def _validate_media_url(raw: Optional[str]) -> Optional[str]:
@@ -179,7 +232,7 @@ def get_scheduled_post(
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_scheduled_post(
     payload: ScheduledPostCreate,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Create a scheduled post, atomically enforcing MONTHLY_POST_LIMIT_REACHED."""
@@ -198,17 +251,17 @@ def create_scheduled_post(
     cleaned_title = (payload.title or "").strip() or None
     cleaned_media = _validate_media_url(payload.media_url)
 
-    page = _verify_page_ownership(db, current_user.workspace_id, payload.facebook_page_id)
+    page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
 
     # Serialize concurrent scheduled-post creation per workspace on PostgreSQL.
     db.scalar(
         select(Workspace.id)
-        .where(Workspace.id == current_user.workspace_id)
+        .where(Workspace.id == ctx.workspace_id)
         .with_for_update()
     )
 
     try:
-        enforce_usage_limit(db, current_user.workspace_id, "scheduled_posts", increment=1)
+        enforce_usage_limit(db, ctx.workspace_id, "scheduled_posts", increment=1)
     except SubscriptionLimitExceededError as exc:
         db.rollback()
         raise HTTPException(
@@ -217,9 +270,9 @@ def create_scheduled_post(
         ) from exc
 
     post = ScheduledPost(
-        workspace_id=current_user.workspace_id,
+        workspace_id=ctx.workspace_id,
         facebook_page_id=page.id if page is not None else None,
-        created_by_user_id=current_user.id,
+        created_by_user_id=ctx.user_id,
         title=cleaned_title,
         content=cleaned_content,
         media_url=cleaned_media,
@@ -230,7 +283,7 @@ def create_scheduled_post(
     db.flush()
 
     # Atomically consume monthly scheduled_posts quota in the exact same transaction.
-    increment_usage(db, current_user.workspace_id, "scheduled_posts", amount=1, commit=False)
+    increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
     db.commit()
     db.refresh(post)
     if page is not None:
@@ -238,11 +291,167 @@ def create_scheduled_post(
     return _serialize_scheduled_post(post)
 
 
+@router.post("/publish-now", status_code=status.HTTP_201_CREATED)
+def publish_post_now(
+    payload: PublishNowRequest,
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Publish a post immediately to a connected Facebook Page via Meta Graph API.
+
+    OWNER, ADMIN, and MODERATOR can publish through the workspace's encrypted
+    Page access token (never exposed to the caller). VIEWER is denied (403).
+    """
+    cleaned_content = (payload.content or "").strip()
+    cleaned_media = _validate_media_url(payload.media_url)
+    cleaned_link = _validate_media_url(payload.link_url)
+    if not cleaned_content and not cleaned_media and not cleaned_link:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Add post text, a link URL, or an image URL before publishing.",
+        )
+
+    page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
+    if page is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Facebook Page not found in your workspace.",
+        )
+    page_token = _validate_page_for_publish(page)
+
+    db.scalar(
+        select(Workspace.id)
+        .where(Workspace.id == ctx.workspace_id)
+        .with_for_update()
+    )
+    try:
+        enforce_usage_limit(db, ctx.workspace_id, "scheduled_posts", increment=1)
+    except SubscriptionLimitExceededError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail=exc.to_payload(),
+        ) from exc
+
+    now = datetime.now(timezone.utc)
+    meta_post_id: Optional[str] = None
+    error_message: Optional[str] = None
+    post_status = "published"
+    published_at: Optional[datetime] = now
+
+    try:
+        result = publish_facebook_page_post(
+            page.fb_page_id,
+            page_token,
+            message=cleaned_content,
+            link=cleaned_link,
+            image_url=cleaned_media,
+        )
+        meta_post_id = result.get("meta_post_id")
+    except MetaGraphError as exc:
+        post_status = "failed"
+        published_at = None
+        error_message = str(exc)
+
+    post = ScheduledPost(
+        workspace_id=ctx.workspace_id,
+        facebook_page_id=page.id,
+        created_by_user_id=ctx.user_id,
+        title=(payload.title or "").strip() or None,
+        content=cleaned_content or cleaned_link or "(Photo post)",
+        media_url=cleaned_media or cleaned_link,
+        scheduled_for=now,
+        status=post_status,
+        error_message=error_message,
+        published_at=published_at,
+    )
+    db.add(post)
+    db.flush()
+    if post_status == "published":
+        increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
+    db.commit()
+    db.refresh(post)
+    post.facebook_page = page
+
+    if post_status == "failed":
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=error_message or "Failed to publish post to Facebook.",
+        )
+
+    out = _serialize_scheduled_post(post)
+    out["meta_post_id"] = meta_post_id
+    return out
+
+
+@router.post("/{post_id}/publish")
+def publish_existing_post(
+    post_id: uuid.UUID,
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Publish a saved draft/scheduled/failed post immediately to Facebook."""
+    post = db.scalar(
+        select(ScheduledPost)
+        .options(joinedload(ScheduledPost.facebook_page))
+        .where(
+            ScheduledPost.id == post_id,
+            ScheduledPost.workspace_id == ctx.workspace_id,
+        )
+    )
+    if post is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Scheduled post not found.",
+        )
+    if post.status == "published":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This post has already been published.",
+        )
+    if post.facebook_page_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Assign a connected Facebook Page before publishing.",
+        )
+
+    page = _verify_page_ownership(db, ctx.workspace_id, post.facebook_page_id)
+    assert page is not None
+    page_token = _validate_page_for_publish(page)
+
+    try:
+        result = publish_facebook_page_post(
+            page.fb_page_id,
+            page_token,
+            message=post.content,
+            image_url=post.media_url,
+        )
+    except MetaGraphError as exc:
+        post.status = "failed"
+        post.error_message = str(exc)
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    post.status = "published"
+    post.error_message = None
+    post.published_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(post)
+    post.facebook_page = page
+
+    out = _serialize_scheduled_post(post)
+    out["meta_post_id"] = result.get("meta_post_id")
+    return out
+
+
 @router.patch("/{post_id}")
 def update_scheduled_post(
     post_id: uuid.UUID,
     payload: ScheduledPostUpdate,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Edit an existing scheduled post (allowed even when at the monthly quota limit)."""
@@ -251,7 +460,7 @@ def update_scheduled_post(
         .options(joinedload(ScheduledPost.facebook_page))
         .where(
             ScheduledPost.id == post_id,
-            ScheduledPost.workspace_id == current_user.workspace_id,
+            ScheduledPost.workspace_id == ctx.workspace_id,
         )
     )
     if post is None:
@@ -262,7 +471,7 @@ def update_scheduled_post(
 
     fields = payload.model_fields_set
     if "facebook_page_id" in fields:
-        page = _verify_page_ownership(db, current_user.workspace_id, payload.facebook_page_id)
+        page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
         post.facebook_page_id = page.id if page is not None else None
         post.facebook_page = page
     if "title" in fields:
@@ -296,14 +505,14 @@ def update_scheduled_post(
 @router.delete("/{post_id}")
 def delete_scheduled_post(
     post_id: uuid.UUID,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Delete an existing scheduled post (allowed even when at the monthly quota limit)."""
     post = db.scalar(
         select(ScheduledPost).where(
             ScheduledPost.id == post_id,
-            ScheduledPost.workspace_id == current_user.workspace_id,
+            ScheduledPost.workspace_id == ctx.workspace_id,
         )
     )
     if post is None:

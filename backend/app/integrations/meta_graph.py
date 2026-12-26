@@ -16,6 +16,12 @@ REQUIRED_META_PERMISSIONS: dict[str, str] = {
     "pages_manage_metadata": "Manage Page webhook subscriptions and metadata",
 }
 
+# Separate optional-for-legacy-readiness dict so existing Comment/Messenger
+# pages stay connected without flipping to permission_missing until reconnected.
+POST_PUBLISH_META_PERMISSIONS: dict[str, str] = {
+    "pages_manage_posts": "Create, edit, and publish posts on your Facebook Page",
+}
+
 _TRANSIENT_ERROR_CODES = {1, 2, 4, 17, 32, 341, 613}
 _REAUTH_ERROR_CODES = {190, 102}
 _REAUTH_SUBCODES = {458, 459, 460, 463, 464, 467, 490}
@@ -151,11 +157,15 @@ def build_meta_oauth_url(state: str) -> str:
             "Meta OAuth is not configured. Set META_APP_ID, META_APP_SECRET, and META_REDIRECT_URI."
         )
     version = settings.meta_graph_api_version.strip() or "v27.0"
+    all_scopes = [
+        *REQUIRED_META_PERMISSIONS.keys(),
+        *POST_PUBLISH_META_PERMISSIONS.keys(),
+    ]
     params = {
         "client_id": settings.meta_app_id.strip(),
         "redirect_uri": settings.meta_redirect_uri.strip(),
         "state": state,
-        "scope": ",".join(REQUIRED_META_PERMISSIONS.keys()),
+        "scope": ",".join(all_scopes),
         "response_type": "code",
     }
     return f"https://www.facebook.com/{version}/dialog/oauth?{urlencode(params)}"
@@ -756,6 +766,85 @@ def fetch_page_recent_messenger_conversations(
             }
         )
     return results
+
+
+def publish_facebook_page_post(
+    fb_page_id: str,
+    page_access_token: str,
+    *,
+    message: str,
+    link: str | None = None,
+    image_url: str | None = None,
+) -> dict[str, Any]:
+    """Publish a post (text/link or photo URL) to a Facebook Page via Graph API.
+
+    Requires the Page access token to carry `pages_manage_posts`.
+    Never logs or exposes access tokens in errors.
+    """
+    cleaned_page_id = (fb_page_id or "").strip()
+    if not cleaned_page_id:
+        raise MetaGraphError("Facebook Page ID is missing.", category="invalid_request")
+    if not page_access_token:
+        raise MetaGraphError("Facebook Page access token is missing.", category="needs_reauth", is_auth_error=True)
+
+    cleaned_msg = (message or "").strip()
+    cleaned_image = (image_url or "").strip() or None
+    cleaned_link = (link or "").strip() or None
+
+    if not cleaned_msg and not cleaned_image and not cleaned_link:
+        raise MetaGraphError(
+            "Post message, link, or image URL is required.",
+            category="invalid_request",
+        )
+
+    if cleaned_image:
+        url = f"{_graph_base_url()}/{cleaned_page_id}/photos"
+        form_data: dict[str, str] = {
+            "url": cleaned_image,
+            "access_token": page_access_token,
+        }
+        if cleaned_msg:
+            form_data["caption"] = cleaned_msg
+    else:
+        url = f"{_graph_base_url()}/{cleaned_page_id}/feed"
+        form_data = {
+            "access_token": page_access_token,
+        }
+        if cleaned_msg:
+            form_data["message"] = cleaned_msg
+        if cleaned_link:
+            form_data["link"] = cleaned_link
+
+    try:
+        resp = _get_shared_http_client().post(url, data=form_data)
+    except httpx.HTTPError as exc:
+        raise MetaGraphError(
+            "Meta service is temporarily unreachable.",
+            category="temporary_error",
+        ) from exc
+
+    data = _raise_for_meta_error(resp, "Failed to publish post to Facebook Page.")
+    post_id = str(data.get("post_id") or data.get("id") or "").strip()
+    return {"meta_post_id": post_id or None, "raw_id": str(data.get("id") or "").strip() or None}
+
+
+def delete_facebook_page_post(fb_post_id: str, page_access_token: str) -> bool:
+    """Delete a published Facebook Page post via Graph API."""
+    cleaned_post_id = (fb_post_id or "").strip()
+    if not cleaned_post_id or not page_access_token:
+        raise MetaGraphError("Post ID and Page access token are required.", category="invalid_request")
+
+    url = f"{_graph_base_url()}/{cleaned_post_id}"
+    try:
+        resp = _get_shared_http_client().delete(url, params={"access_token": page_access_token})
+    except httpx.HTTPError as exc:
+        raise MetaGraphError(
+            "Meta service is temporarily unreachable.",
+            category="temporary_error",
+        ) from exc
+
+    data = _raise_for_meta_error(resp, "Failed to delete Facebook Page post.")
+    return bool(data.get("success", True))
 
 
 

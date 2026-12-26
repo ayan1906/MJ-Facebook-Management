@@ -22,6 +22,7 @@ from app.core.permissions import (
     sanitize_permissions_for_role,
 )
 from app.models.billing import SubscriptionEvent
+from app.models.facebook_page import FacebookPage
 from app.models.team import (
     WorkspaceInvitation,
     WorkspaceMembership,
@@ -920,6 +921,23 @@ def accept_invitation(
     invitation.accepted_by_user_id = current_user.id
     invitation.accepted_at = now
 
+    # Automatically route an invited member into the inviting workspace when their
+    # previous personal workspace has no connected Facebook Pages. Their explicit
+    # WorkspaceMembership row strictly enforces MODERATOR/ADMIN/VIEWER permissions.
+    switched_active_workspace = False
+    if current_user.role != "super_admin" and current_user.workspace_id != invitation.workspace_id:
+        old_ws_has_pages = db.scalar(
+            select(FacebookPage.id)
+            .where(
+                FacebookPage.workspace_id == current_user.workspace_id,
+                FacebookPage.is_connected.is_(True),
+            )
+            .limit(1)
+        )
+        if old_ws_has_pages is None:
+            current_user.workspace_id = invitation.workspace_id
+            switched_active_workspace = True
+
     try:
         db.flush()
     except IntegrityError as exc:
@@ -939,6 +957,7 @@ def accept_invitation(
             "user_id": str(current_user.id),
             "email": invitation.email,
             "role": role,
+            "switched_active_workspace": switched_active_workspace,
             "facebook_profile_verified": False,
         },
     )
@@ -953,6 +972,7 @@ def accept_invitation(
     return {
         "accepted": True,
         "workspace_id": str(invitation.workspace_id),
+        "switched_active_workspace": switched_active_workspace,
         "member": _serialize_member_from_membership(membership),
         "invitation": serialize_invitation(invitation),
     }
