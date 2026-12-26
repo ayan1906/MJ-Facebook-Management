@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.v1 import (
     ai,
+    analytics,
     announcements,
     auth,
     billing,
@@ -26,6 +27,7 @@ api_v1_router.include_router(health.router)
 api_v1_router.include_router(auth.router)
 api_v1_router.include_router(billing.router)
 api_v1_router.include_router(dashboard.router)
+api_v1_router.include_router(analytics.router)
 api_v1_router.include_router(announcements.router)
 api_v1_router.include_router(workspaces.router)
 api_v1_router.include_router(pages.router)
