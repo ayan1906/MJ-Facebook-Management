@@ -235,6 +235,9 @@ class OpenAICompatibleAdapter(BaseAIProviderAdapter):
             val = usage_raw.get(key)
             if isinstance(val, int) and val >= 0:
                 usage[key] = val
+        details = usage_raw.get("prompt_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+            usage["cached_tokens"] = details["cached_tokens"]
 
         return AIGeneratedReply(
             text=text,

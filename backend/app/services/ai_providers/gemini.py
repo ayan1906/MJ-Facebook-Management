@@ -1,3 +1,4 @@
+import hashlib
 import time
 from typing import Any
 
@@ -18,6 +19,19 @@ from app.services.ai_providers.base import (
 )
 
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_CACHE_TTL_SECONDS = 3600
+_GEMINI_CACHE_MIN_CHARS = 1200
+_GEMINI_SKIP_TTL_SECONDS = 3600
+
+# In-memory cache keyed by (sha256(api_key), model_id, sha256(system_instruction)).
+# Never stores raw API keys. Value: (cache_name_or_none, expires_at_monotonic)
+_gemini_instruction_cache: dict[tuple[str, str, str], tuple[str | None, float]] = {}
+
+
+def _cache_key(api_key: str, model_id: str, sys_text: str) -> tuple[str, str, str]:
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    sys_hash = hashlib.sha256(sys_text.encode("utf-8")).hexdigest()
+    return (key_hash, model_id, sys_hash)
 
 
 class GeminiAdapter(BaseAIProviderAdapter):
@@ -137,6 +151,56 @@ class GeminiAdapter(BaseAIProviderAdapter):
         models.sort(key=lambda m: m.id.lower())
         return models
 
+    async def _get_or_create_cached_content(
+        self,
+        *,
+        api_key: str,
+        model_id: str,
+        headers: dict[str, str],
+        sys_text: str,
+    ) -> str | None:
+        """Upload system_instruction once via Gemini Context Caching; refresh only when hash changes."""
+        if len(sys_text) < _GEMINI_CACHE_MIN_CHARS:
+            return None
+
+        now = time.monotonic()
+        ck = _cache_key(api_key, model_id, sys_text)
+        cached = _gemini_instruction_cache.get(ck)
+        if cached is not None and cached[1] > now:
+            return cached[0]
+
+        cache_url = f"{self.base_url}/cachedContents"
+        body = {
+            "model": f"models/{model_id}",
+            "systemInstruction": {"parts": [{"text": sys_text}]},
+            "ttl": f"{_GEMINI_CACHE_TTL_SECONDS}s",
+        }
+        try:
+            async with self._create_client() as client:
+                resp = await client.post(cache_url, headers=headers, json=body)
+        except httpx.HTTPError:
+            return None
+
+        if resp.status_code >= 400:
+            # Too small or unsupported on this model — remember for 1h so we never waste extra calls
+            _gemini_instruction_cache[ck] = (None, now + _GEMINI_SKIP_TTL_SECONDS)
+            return None
+
+        try:
+            data = resp.json()
+        except ValueError:
+            _gemini_instruction_cache[ck] = (None, now + _GEMINI_SKIP_TTL_SECONDS)
+            return None
+
+        name = data.get("name") if isinstance(data, dict) else None
+        if isinstance(name, str) and name.strip():
+            # Refresh slightly before upstream TTL expiry
+            _gemini_instruction_cache[ck] = (name.strip(), now + _GEMINI_CACHE_TTL_SECONDS - 120)
+            return name.strip()
+
+        _gemini_instruction_cache[ck] = (None, now + _GEMINI_SKIP_TTL_SECONDS)
+        return None
+
     async def generate_reply(
         self,
         *,
@@ -168,13 +232,29 @@ class GeminiAdapter(BaseAIProviderAdapter):
                 "temperature": max(0.0, min(2.0, float(temperature))),
             },
         }
+        cached_name: str | None = None
         if sys_text:
-            payload["system_instruction"] = {"parts": [{"text": sys_text}]}
+            cached_name = await self._get_or_create_cached_content(
+                api_key=api_key,
+                model_id=model_id,
+                headers=headers,
+                sys_text=sys_text,
+            )
+            if cached_name:
+                payload["cachedContent"] = cached_name
+            else:
+                payload["system_instruction"] = {"parts": [{"text": sys_text}]}
 
         url = f"{self.base_url}/models/{model_id}:generateContent"
         try:
             async with self._create_client() as client:
                 resp = await client.post(url, headers=headers, json=payload)
+                # If a cached resource expired early server-side, clear it and retry inline once
+                if cached_name and resp.status_code in {400, 404}:
+                    _gemini_instruction_cache.pop(_cache_key(api_key, model_id, sys_text), None)
+                    payload.pop("cachedContent", None)
+                    payload["system_instruction"] = {"parts": [{"text": sys_text}]}
+                    resp = await client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             raise AIProviderError(
                 "Google Gemini request timed out.",
@@ -231,6 +311,7 @@ class GeminiAdapter(BaseAIProviderAdapter):
             "promptTokenCount": "prompt_tokens",
             "candidatesTokenCount": "completion_tokens",
             "totalTokenCount": "total_tokens",
+            "cachedContentTokenCount": "cached_tokens",
         }
         for src_key, dst_key in mapping.items():
             val = usage_raw.get(src_key)

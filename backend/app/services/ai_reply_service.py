@@ -1,7 +1,9 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import hashlib
 import logging
+import re
 from typing import Any
 import uuid
 
@@ -28,7 +30,20 @@ ALLOWED_CHANNELS: tuple[str, ...] = ("comment", "messenger")
 MAX_AI_REPLY_CHARS = 2000
 DEFAULT_COMMENT_MAX_OUTPUT_TOKENS = 1000
 DEFAULT_MESSENGER_MAX_OUTPUT_TOKENS = 1000
-MESSENGER_CONTEXT_LIMIT = 12
+MESSENGER_CONTEXT_LIMIT = 8
+MESSENGER_HISTORY_CHAR_LIMIT = 400
+
+_prompt_cache: dict[tuple[str, str, str, str, str], str] = {}
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def _normalize_instruction_text(text: str | None) -> str:
+    """Normalize whitespace so identical instructions always produce a byte-identical prefix."""
+    raw = (text or "").replace("\r\n", "\n").strip()
+    if not raw:
+        return ""
+    lines = [line.rstrip() for line in raw.split("\n")]
+    return _MULTI_BLANK_RE.sub("\n\n", "\n".join(lines)).strip()
 
 
 def build_default_system_prompt(
@@ -38,28 +53,39 @@ def build_default_system_prompt(
     page_category: str | None = None,
     custom_instruction: str | None = None,
 ) -> str:
-    """Build a multi-page aware default system prompt combined with custom workspace instructions."""
+    """Build a compact, deterministic, multi-page system prompt cached by instruction hash.
+
+    Rebuilds ONLY when Page identity or custom_instruction changes — keeping a byte-identical
+    prefix so provider prompt caching / Gemini cachedContents minimize repeated token billing.
+    """
     clean_name = " ".join((page_name or "").split()).strip()[:120]
     clean_cat = " ".join((page_category or "").split()).strip()[:80]
+    clean_custom = _normalize_instruction_text(custom_instruction)
+    custom_hash = hashlib.sha256(clean_custom.encode("utf-8")).hexdigest()[:16]
+    cache_key = (channel, clean_name, clean_cat, custom_hash, str(len(clean_custom)))
+    cached = _prompt_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     cat_suffix = f" ({clean_cat})" if clean_cat else ""
+    if channel == "comment":
+        base = (
+            f'Human admin of Facebook Page "{clean_name}"{cat_suffix}. '
+            "Reply naturally to the specific post and comment in 1-2 short sentences. "
+            "No robotic/AI phrases. Never invent unstated prices or facts."
+        )
+    else:
+        base = (
+            f'Human admin of Facebook Page "{clean_name}"{cat_suffix} on Messenger. '
+            "Use prior chat context; don't repeat yourself. Reply in 1-3 short natural sentences. "
+            "No robotic/AI phrases. Never invent unstated prices or facts."
+        )
 
-    channel_label = "Facebook post comments" if channel == "comment" else "Facebook Messenger"
-    length_guidance = (
-        "Keep replies short and natural (1-2 casual sentences) like a real admin replying to a comment."
-        if channel == "comment"
-        else "Keep replies short, natural, and clear (1-3 sentences). Use the previous conversation messages to stay in context and never repeat yourself."
-    )
-
-    base = (
-        f'You are a real, friendly human admin managing the Facebook Page "{clean_name}"{cat_suffix}. '
-        f'Reply in {channel_label} strictly on behalf of "{clean_name}" — '
-        "never confuse it with any other Page, never mention being an AI or a page management system, "
-        f"and never invent unstated prices, stock, or policies. {length_guidance}"
-    )
-    custom = (custom_instruction or "").strip()
-    if not custom:
-        return base
-    return f"{base}\n\nAdditional Page instructions:\n{custom}"[:4000]
+    prompt = f"{base}\n{clean_custom}"[:4000] if clean_custom else base
+    if len(_prompt_cache) > 256:
+        _prompt_cache.clear()
+    _prompt_cache[cache_key] = prompt
+    return prompt
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,31 +129,23 @@ def build_comment_context(
     post_text: str | None = None,
     parent_comment_text: str | None = None,
 ) -> list[dict[str, str]]:
-    """Build bounded post-aware context for a natural, non-generic Facebook comment reply."""
+    """Build compact post-aware user context (guidance lives once in the cached system prompt)."""
     sections: list[str] = []
     caption = (post_text or comment.post_title or "").strip()
     if caption:
-        sections.append(f"Facebook post caption:\n{caption[:1000]}")
+        sections.append(f"Post:\n{caption[:700]}")
     else:
-        sections.append(
-            "Facebook post caption: (not available — respond only to the comment without inventing post details)"
-        )
+        sections.append("Post: (unavailable)")
 
     parent_text = (parent_comment_text or "").strip()
     if parent_text:
-        sections.append(f"Parent comment being replied to:\n{parent_text[:350]}")
+        sections.append(f"Parent comment:\n{parent_text[:240]}")
 
     customer_name = (comment.customer_name or "").strip()
     if customer_name and customer_name.lower() != "facebook user":
-        sections.append(f"Commenter name: {customer_name[:80]}")
+        sections.append(f"User: {customer_name[:60]}")
 
-    sections.append(
-        "Context guidance: Reply directly to what the user said in relation to this exact post. "
-        "Keep it natural, warm, and human like a real Page admin in the same language as the commenter "
-        "(Bangla, Banglish, or English). Avoid robotic or generic AI phrases. "
-        "Never invent prices, specs, or promises not stated in the post caption."
-    )
-    return [{"role": "user", "content": "\n\n".join(sections)[:1500]}]
+    return [{"role": "user", "content": "\n".join(sections)[:1100]}]
 
 
 def build_messenger_context(
@@ -138,7 +156,7 @@ def build_messenger_context(
     exclude_message_id: uuid.UUID | None = None,
     limit: int = MESSENGER_CONTEXT_LIMIT,
 ) -> list[dict[str, str]]:
-    """Build bounded chronological conversation context strictly scoped by workspace."""
+    """Build compact chronological conversation context strictly scoped by workspace."""
     query = select(MessengerMessage).where(
         MessengerMessage.workspace_id == workspace_id,
         MessengerMessage.conversation_id == conversation_id,
@@ -158,7 +176,7 @@ def build_messenger_context(
         if not body:
             continue
         role = "user" if row.sender_type == "customer" else "assistant"
-        turns.append({"role": role, "content": body[:1500]})
+        turns.append({"role": role, "content": body[:MESSENGER_HISTORY_CHAR_LIMIT]})
     return turns
 
 
@@ -405,12 +423,14 @@ def generate_ai_reply_for_channel(
         )
 
     logger.info(
-        "ai_reply_generated workspace=%s channel=%s provider=%s model=%s reply_len=%d",
+        "ai_reply_generated workspace=%s channel=%s provider=%s model=%s reply_len=%d prompt_tok=%s cached_tok=%s",
         workspace_id,
         channel_key,
         generated.provider,
         generated.model,
         len(validated_text),
+        (generated.usage or {}).get("prompt_tokens"),
+        (generated.usage or {}).get("cached_tokens"),
     )
     return AIReplyResult(
         ok=True,

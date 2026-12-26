@@ -138,7 +138,9 @@ def test_polled_comment_passes_post_caption_and_parent_comment_to_ai(post_ctx_db
         assert "1450 BDT" in ctx_text
         assert "Is black color still in stock?" in ctx_text
         assert "Rahim" in ctx_text
-        assert "human like a real Page admin" in ctx_text
+        assert "Human admin" in adapter.calls[0]["system_instruction"]
+        # Guidance must live once in system_instruction, not repeated in user context
+        assert "Context guidance:" not in ctx_text
 
 
 def test_webhook_comment_fetches_post_context_on_demand_and_handles_failure(post_ctx_db, monkeypatch):
@@ -189,7 +191,7 @@ def test_webhook_comment_fetches_post_context_on_demand_and_handles_failure(post
         }
         c2 = comment_automation_service.process_comment_event(db, ev_fail, enrich_from_meta=True)
         assert c2.reply_status == "replied"
-        assert "not available" in adapter.calls[1]["context_messages"][0]["content"]
+        assert "unavailable" in adapter.calls[1]["context_messages"][0]["content"]
 
 
 def test_auto_reply_does_not_fetch_post_context(post_ctx_db, monkeypatch):
@@ -368,3 +370,74 @@ def test_multipage_default_system_prompt_messenger_context_and_1k_tokens(post_ct
         assert "Tech Hub BD" in c_call["system_instruction"]
         assert "Electronics Store" in c_call["system_instruction"]
         assert "MJ Fashion" not in c_call["system_instruction"]
+
+
+def test_gemini_instruction_cached_once_and_updated_only_on_change():
+    import asyncio
+    import httpx
+    from app.services.ai_providers import gemini as gemini_mod
+    from app.services.ai_providers.gemini import GeminiAdapter
+
+    gemini_mod._gemini_instruction_cache.clear()
+    cache_uploads = []
+    generate_payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/cachedContents"):
+            cache_uploads.append(body)
+            return httpx.Response(200, json={"name": f"cachedContents/mj_{len(cache_uploads)}"})
+        if ":generateContent" in request.url.path:
+            generate_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"parts": [{"text": "হ্যালো ভাই!"}]}}],
+                    "usageMetadata": {
+                        "promptTokenCount": 50,
+                        "candidatesTokenCount": 8,
+                        "totalTokenCount": 58,
+                        "cachedContentTokenCount": 40,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    adapter = GeminiAdapter(transport=httpx.MockTransport(handler))
+    long_instr_v1 = "Rule: " + ("Reply in natural Bangla and keep replies short. " * 30)
+    long_instr_v2 = "Rule: " + ("Reply in natural Bangla with friendly tone. " * 30)
+
+    async def run():
+        r1 = await adapter.generate_reply(
+            api_key="AIzaCacheTestKey1234",
+            model="gemini-2.0-flash",
+            user_message="price?",
+            system_instruction=long_instr_v1,
+        )
+        r2 = await adapter.generate_reply(
+            api_key="AIzaCacheTestKey1234",
+            model="gemini-2.0-flash",
+            user_message="delivery?",
+            system_instruction=long_instr_v1,
+        )
+        r3 = await adapter.generate_reply(
+            api_key="AIzaCacheTestKey1234",
+            model="gemini-2.0-flash",
+            user_message="stock?",
+            system_instruction=long_instr_v2,
+        )
+        return r1, r2, r3
+
+    r1, r2, r3 = asyncio.run(run())
+    # Uploaded once for v1 (reused on r2!), uploaded again only when v2 changed
+    assert len(cache_uploads) == 2
+    assert generate_payloads[0]["cachedContent"] == "cachedContents/mj_1"
+    assert "system_instruction" not in generate_payloads[0]
+    assert generate_payloads[1]["cachedContent"] == "cachedContents/mj_1"
+    assert "system_instruction" not in generate_payloads[1]
+    assert generate_payloads[2]["cachedContent"] == "cachedContents/mj_2"
+    assert "system_instruction" not in generate_payloads[2]
+    assert r1.usage.get("cached_tokens") == 40
+    assert r2.usage.get("cached_tokens") == 40
+    assert r3.usage.get("cached_tokens") == 40
+    gemini_mod._gemini_instruction_cache.clear()
