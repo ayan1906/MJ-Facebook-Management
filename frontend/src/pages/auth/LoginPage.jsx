@@ -106,7 +106,7 @@ export default function LoginPage() {
           Sign in
         </p>
         <h1
-          className="text-2xl font-medium tracking-tight"
+          className="text-xl font-medium tracking-tight sm:text-2xl"
           style={{ color: 'var(--text-primary)' }}
         >
           Sign in to MJ
@@ -147,7 +147,7 @@ export default function LoginPage() {
               type="button"
               disabled={resending || cooldown > 0}
               onClick={handleResendConfirmation}
-              className="cursor-pointer rounded border border-current px-2.5 py-1 text-[11px] font-medium transition-opacity disabled:opacity-60"
+              className="cursor-pointer rounded border border-current px-3 py-1.5 text-[11px] font-medium transition-opacity disabled:opacity-60"
             >
               {resending
                 ? 'Sending...'
@@ -197,7 +197,7 @@ export default function LoginPage() {
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@company.com"
               required
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-base sm:text-sm"
             />
           </div>
         </div>
@@ -234,13 +234,13 @@ export default function LoginPage() {
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter password"
               required
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-10 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-11 text-base sm:text-sm"
             />
             <button
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
+              className="absolute right-0.5 top-1/2 flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
               style={{ color: 'var(--text-muted)' }}
             >
               {showPassword ? (
@@ -273,7 +273,7 @@ export default function LoginPage() {
       </form>
 
       <div
-        className="mt-6 flex items-center justify-between border-t pt-5 text-xs"
+        className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t pt-5 text-xs"
         style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
       >
         <span>Don&apos;t have an account?</span>

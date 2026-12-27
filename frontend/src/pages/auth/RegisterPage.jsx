@@ -80,7 +80,7 @@ export default function RegisterPage() {
           New workspace
         </p>
         <h1
-          className="text-2xl font-medium tracking-tight"
+          className="text-xl font-medium tracking-tight sm:text-2xl"
           style={{ color: 'var(--text-primary)' }}
         >
           Create your account
@@ -156,7 +156,7 @@ export default function RegisterPage() {
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
               placeholder="Your name"
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-base sm:text-sm"
             />
           </div>
         </div>
@@ -184,7 +184,7 @@ export default function RegisterPage() {
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@company.com"
               required
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-base sm:text-sm"
             />
           </div>
         </div>
@@ -213,13 +213,13 @@ export default function RegisterPage() {
               placeholder="Minimum 6 characters"
               minLength={6}
               required
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-10 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-11 text-base sm:text-sm"
             />
             <button
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
+              className="absolute right-0.5 top-1/2 flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
               style={{ color: 'var(--text-muted)' }}
             >
               {showPassword ? (
@@ -255,7 +255,7 @@ export default function RegisterPage() {
       </form>
 
       <div
-        className="mt-6 flex items-center justify-between border-t pt-5 text-xs"
+        className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t pt-5 text-xs"
         style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
       >
         <span>Already have an account?</span>

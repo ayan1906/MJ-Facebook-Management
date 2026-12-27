@@ -63,7 +63,7 @@ export default function ForgotPasswordPage() {
           Recovery
         </p>
         <h1
-          className="text-2xl font-medium tracking-tight"
+          className="text-xl font-medium tracking-tight sm:text-2xl"
           style={{ color: 'var(--text-primary)' }}
         >
           Reset your password
@@ -127,7 +127,7 @@ export default function ForgotPasswordPage() {
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@company.com"
               required
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-base sm:text-sm"
             />
           </div>
         </div>
@@ -153,7 +153,7 @@ export default function ForgotPasswordPage() {
       </form>
 
       <div
-        className="mt-6 flex items-center justify-between border-t pt-5 text-xs"
+        className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t pt-5 text-xs"
         style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
       >
         <Link

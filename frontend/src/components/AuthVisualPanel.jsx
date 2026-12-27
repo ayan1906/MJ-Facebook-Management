@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import { AnimatePresence, motion } from 'motion/react'
-import { ArrowLeft, ArrowRight, MessageSquareText, CornerDownRight } from 'lucide-react'
+import { ArrowLeft, ArrowRight, CornerDownRight, MessageSquareText } from 'lucide-react'
 import { EASE_SMOOTH } from '../utils/motion'
 
 const PANEL_COPY = {
@@ -53,26 +53,26 @@ export default function AuthVisualPanel({ mode = 'login', className = '' }) {
     <div
       className={`relative flex h-full w-full flex-col justify-between overflow-hidden bg-[#0b0b0d] p-7 text-[#fafafa] xl:p-8 ${className}`}
     >
-      {/* Monochrome architectural visual */}
+      {/* Monochrome editorial studio workspace visual */}
       <img
-        src="/auth-panel.jpg"
+        src="/auth-workspace.jpg"
         alt=""
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-center grayscale contrast-[1.04]"
+        className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-top grayscale"
         loading="eager"
       />
 
-      {/* Neutral matte scrim for crisp typography contrast in both light and dark modes */}
+      {/* Smooth matte scrim keeping upper photo visible and lower typography razor sharp */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0"
         style={{
           background:
-            'linear-gradient(180deg, rgba(9,9,11,0.48) 0%, rgba(9,9,11,0.12) 34%, rgba(9,9,11,0.46) 60%, rgba(9,9,11,0.92) 100%)',
+            'linear-gradient(180deg, rgba(9,9,11,0.44) 0%, rgba(9,9,11,0.22) 32%, rgba(9,9,11,0.78) 62%, rgba(9,9,11,0.96) 100%)',
         }}
       />
 
-      {/* Subtle hairline border inner frame */}
+      {/* Subtle hairline inner border */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 rounded-[inherit] border border-white/12"
@@ -80,12 +80,12 @@ export default function AuthVisualPanel({ mode = 'login', className = '' }) {
 
       {/* Top metadata row */}
       <div className="relative z-10 flex items-center justify-between gap-4">
-        <span className="inline-flex items-center gap-2 rounded-full border border-white/16 bg-black/45 px-3 py-1 text-[11px] font-medium text-white/90 backdrop-blur-sm">
+        <span className="inline-flex items-center gap-2 rounded-full border border-white/16 bg-[#0b0b0d]/70 px-3 py-1 text-[11px] font-medium text-white/95 backdrop-blur-sm">
           <span className="h-1.5 w-1.5 rounded-full bg-white" aria-hidden="true" />
           MJ Page Management
         </span>
         <span
-          className="text-[11px] text-white/65"
+          className="text-[11px] text-white/75"
           style={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' }}
         >
           {copy.eyebrow}
@@ -94,38 +94,38 @@ export default function AuthVisualPanel({ mode = 'login', className = '' }) {
 
       {/* Product preview moment + mode switch copy */}
       <div className="relative z-10 mt-auto space-y-6">
-        {/* Authentic miniature monochrome conversation preview */}
+        {/* Matte solid-tinted conversation preview card — zero blotchy bleed-through */}
         <div
           aria-hidden="true"
-          className="rounded-xl border border-white/14 bg-black/55 p-4 backdrop-blur-md"
+          className="rounded-xl border border-white/12 bg-[#0e0e11]/92 p-4 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-sm"
         >
-          <div className="flex items-center justify-between gap-2 pb-3 text-[11px] text-white/60">
+          <div className="flex items-center justify-between gap-2 pb-3 text-[11px] text-white/65">
             <span className="inline-flex items-center gap-1.5">
-              <MessageSquareText className="h-3.5 w-3.5 text-white/75" strokeWidth={1.5} />
+              <MessageSquareText className="h-3.5 w-3.5 text-white/80" strokeWidth={1.5} />
               Comment thread
             </span>
             <span style={{ fontFamily: 'var(--font-mono)' }}>Preview</span>
           </div>
 
           <div className="space-y-2.5 border-t border-white/10 pt-3">
-            <div className="rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2">
-              <p className="text-[11px] text-white/55">Incoming comment</p>
-              <p className="mt-0.5 text-xs text-white/90">
+            <div className="rounded-lg border border-white/10 bg-[#17171b] px-3 py-2.5">
+              <p className="text-[11px] text-white/60">Incoming comment</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-white/95">
                 Do you deliver inside Dhaka today?
               </p>
             </div>
 
             <div className="flex items-start gap-2 pl-2">
               <CornerDownRight
-                className="mt-2 h-3.5 w-3.5 shrink-0 text-white/50"
+                className="mt-2.5 h-3.5 w-3.5 shrink-0 text-white/50"
                 strokeWidth={1.5}
               />
-              <div className="flex-1 rounded-lg border border-white/16 bg-white/[0.09] px-3 py-2">
-                <div className="flex items-center justify-between gap-2 text-[11px] text-white/65">
+              <div className="flex-1 rounded-lg border border-white/16 bg-[#1e1e23] px-3 py-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-white/70">
                   <span>Page reply</span>
                   <span style={{ fontFamily: 'var(--font-mono)' }}>Active</span>
                 </div>
-                <p className="mt-0.5 text-xs text-white">
+                <p className="mt-0.5 text-xs leading-relaxed text-white">
                   Yes, inside Dhaka delivery is available. Check your inbox for details.
                 </p>
               </div>
@@ -147,7 +147,7 @@ export default function AuthVisualPanel({ mode = 'login', className = '' }) {
               <h2 className="text-xl font-medium leading-snug tracking-tight text-white xl:text-2xl">
                 {copy.heading}
               </h2>
-              <p className="mt-2 max-w-sm text-xs leading-relaxed text-white/72 xl:text-[13px]">
+              <p className="mt-2 max-w-sm text-xs leading-relaxed text-white/75 xl:text-[13px]">
                 {copy.description}
               </p>
             </div>
@@ -162,7 +162,7 @@ export default function AuthVisualPanel({ mode = 'login', className = '' }) {
                   <span>{copy.ctaLabel}</span>
                   {copy.ctaIcon === 'right' && <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.5} />}
                 </Link>
-                <span className="text-xs text-white/60">{copy.prompt}</span>
+                <span className="text-xs text-white/65">{copy.prompt}</span>
               </div>
             )}
           </motion.div>

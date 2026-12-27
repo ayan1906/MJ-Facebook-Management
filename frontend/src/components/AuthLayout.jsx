@@ -8,26 +8,26 @@ import { EASE_SMOOTH } from '../utils/motion'
 export default function AuthLayout({ title, subtitle, children }) {
   return (
     <div
-      className="flex min-h-screen flex-col justify-between px-4 py-4 sm:px-6 sm:py-6 lg:px-8"
+      className="flex min-h-[100dvh] flex-col justify-between overflow-x-hidden px-3 py-3 sm:px-6 sm:py-6 lg:px-8"
       style={{ backgroundColor: 'var(--bg-app)', color: 'var(--text-primary)' }}
     >
-      <header className="mx-auto flex w-full max-w-5xl items-center justify-between">
+      <header className="mx-auto flex w-full max-w-5xl items-center justify-between gap-3">
         <Link
           to="/login"
-          className="inline-flex items-center gap-2.5 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2"
+          className="inline-flex min-w-0 items-center gap-2 rounded-lg py-1 focus-visible:outline-2 focus-visible:outline-offset-2"
         >
           <MjLogo size={28} />
-          <span className="text-sm font-semibold tracking-tight">MJ Management</span>
+          <span className="truncate text-sm font-semibold tracking-tight">MJ Management</span>
         </Link>
         <ThemeToggle />
       </header>
 
-      <main className="mx-auto my-6 w-full max-w-5xl">
+      <main className="mx-auto my-4 w-full max-w-5xl sm:my-6">
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.28, ease: EASE_SMOOTH }}
-          className="relative overflow-hidden rounded-[24px] border"
+          className="relative overflow-hidden rounded-[20px] border sm:rounded-[24px]"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
@@ -35,21 +35,21 @@ export default function AuthLayout({ title, subtitle, children }) {
           }}
         >
           <div
-            className="relative h-24 w-full overflow-hidden border-b bg-[#0b0b0d] sm:h-28 lg:hidden"
+            className="relative h-28 w-full overflow-hidden border-b bg-[#0b0b0d] sm:h-36 lg:hidden"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
             <img
-              src="/auth-panel.jpg"
+              src="/auth-workspace.jpg"
               alt=""
               aria-hidden="true"
-              className="h-full w-full object-cover object-center grayscale contrast-[1.04]"
+              className="h-full w-full object-cover object-[50%_18%] grayscale"
             />
             <div
               aria-hidden="true"
               className="absolute inset-0"
               style={{
                 background:
-                  'linear-gradient(180deg, rgba(9,9,11,0.3) 0%, rgba(9,9,11,0.84) 100%)',
+                  'linear-gradient(180deg, rgba(9,9,11,0.32) 0%, rgba(9,9,11,0.88) 100%)',
               }}
             />
             <div className="absolute inset-x-0 bottom-0 flex items-center justify-between px-5 pb-3 text-white">
@@ -62,11 +62,11 @@ export default function AuthLayout({ title, subtitle, children }) {
 
           <div className="grid grid-cols-1 lg:min-h-[600px] lg:grid-cols-2">
             {/* Left form column */}
-            <div className="flex flex-col justify-center px-6 py-8 sm:px-10 sm:py-10 lg:px-12 lg:py-12">
+            <div className="flex flex-col justify-center px-5 py-6 sm:px-10 sm:py-10 lg:px-12 lg:py-12">
               <div className="mx-auto w-full max-w-sm">
-                <div className="mb-7">
+                <div className="mb-6 sm:mb-7">
                   <h1
-                    className="text-2xl font-medium tracking-tight"
+                    className="text-xl font-medium tracking-tight sm:text-2xl"
                     style={{ color: 'var(--text-primary)' }}
                   >
                     {title}
@@ -93,11 +93,11 @@ export default function AuthLayout({ title, subtitle, children }) {
       </main>
 
       <footer
-        className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-x-6 gap-y-2 text-[11px]"
+        className="mx-auto flex w-full max-w-5xl flex-col items-center justify-between gap-2 pb-1 text-center text-[11px] sm:flex-row sm:text-left"
         style={{ color: 'var(--text-muted)' }}
       >
         <span>MJ Page Management Platform</span>
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
           <Link
             to="/privacy-policy"
             className="transition-colors hover:underline"

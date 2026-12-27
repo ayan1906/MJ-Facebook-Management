@@ -98,13 +98,13 @@ export default function ResetPasswordPage() {
               placeholder="Minimum 6 characters"
               minLength={6}
               required
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-10 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-11 text-base sm:text-sm"
             />
             <button
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
+              className="absolute right-0.5 top-1/2 flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
               style={{ color: 'var(--text-muted)' }}
             >
               {showPassword ? (
@@ -140,7 +140,7 @@ export default function ResetPasswordPage() {
               placeholder="Re-enter password"
               minLength={6}
               required
-              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-base sm:text-sm"
             />
           </div>
         </div>
