@@ -58,12 +58,12 @@ export default function ForgotPasswordPage() {
       <div className="mb-7">
         <p
           className="mb-2 text-[11px] font-medium"
-          style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
+          style={{ color: 'var(--text-muted)' }}
         >
-          Recovery
+          Account recovery
         </p>
         <h1
-          className="text-xl font-medium tracking-tight sm:text-2xl"
+          className="text-xl font-medium tracking-[-0.02em] sm:text-2xl"
           style={{ color: 'var(--text-primary)' }}
         >
           Reset your password
@@ -72,7 +72,7 @@ export default function ForgotPasswordPage() {
           className="mt-1.5 text-[13px] leading-relaxed"
           style={{ color: 'var(--text-secondary)' }}
         >
-          We will email a password reset link to your registered address
+          Enter your email to receive a password reset link
         </p>
       </div>
 

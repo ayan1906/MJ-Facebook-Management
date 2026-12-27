@@ -101,21 +101,21 @@ export default function LoginPage() {
       <div className="mb-7">
         <p
           className="mb-2 text-[11px] font-medium"
-          style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
+          style={{ color: 'var(--text-muted)' }}
         >
-          Sign in
+          Account access
         </p>
         <h1
-          className="text-xl font-medium tracking-tight sm:text-2xl"
+          className="text-xl font-medium tracking-[-0.02em] sm:text-2xl"
           style={{ color: 'var(--text-primary)' }}
         >
-          Sign in to MJ
+          Sign in to MJ Management
         </h1>
         <p
           className="mt-1.5 text-[13px] leading-relaxed"
           style={{ color: 'var(--text-secondary)' }}
         >
-          Enter your email and password to open your workspace
+          Enter your credentials to access your workspace
         </p>
       </div>
 

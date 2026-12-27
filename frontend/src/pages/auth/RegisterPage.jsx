@@ -75,21 +75,21 @@ export default function RegisterPage() {
       <div className="mb-7">
         <p
           className="mb-2 text-[11px] font-medium"
-          style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
+          style={{ color: 'var(--text-muted)' }}
         >
-          New workspace
+          Get started
         </p>
         <h1
-          className="text-xl font-medium tracking-tight sm:text-2xl"
+          className="text-xl font-medium tracking-[-0.02em] sm:text-2xl"
           style={{ color: 'var(--text-primary)' }}
         >
-          Create your account
+          Create your workspace
         </h1>
         <p
           className="mt-1.5 text-[13px] leading-relaxed"
           style={{ color: 'var(--text-secondary)' }}
         >
-          Set up your workspace for Facebook Page management
+          Set up your account to connect and manage Facebook Pages
         </p>
       </div>
 
