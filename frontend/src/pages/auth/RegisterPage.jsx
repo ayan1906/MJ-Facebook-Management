@@ -1,13 +1,15 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion } from 'motion/react'
 import { Eye, EyeOff, Loader2 } from 'lucide-react'
 import AuthLayout from '../../components/AuthLayout'
 import { useAuth } from '../../hooks/useAuth'
+import { formatAuthError } from '../../lib/authRedirect'
 
 export default function RegisterPage() {
   const { register, isConfigured } = useAuth()
   const navigate = useNavigate()
+  const inFlightRef = useRef(false)
 
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
@@ -16,9 +18,19 @@ export default function RegisterPage() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [successMessage, setSuccessMessage] = useState('')
+  const [cooldown, setCooldown] = useState(0)
+
+  useEffect(() => {
+    if (cooldown <= 0) return undefined
+    const timer = window.setInterval(() => {
+      setCooldown((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [cooldown])
 
   async function handleSubmit(e) {
     e.preventDefault()
+    if (inFlightRef.current || cooldown > 0) return
     setError('')
     setSuccessMessage('')
 
@@ -28,6 +40,7 @@ export default function RegisterPage() {
       return
     }
 
+    inFlightRef.current = true
     setSubmitting(true)
     try {
       const data = await register({
@@ -39,12 +52,21 @@ export default function RegisterPage() {
         navigate('/', { replace: true })
       } else {
         setSuccessMessage(
-          'Account created. Please check your email to confirm your address before signing in.',
+          'Account created. Please check your email (including spam) and click the confirmation link before signing in.',
         )
+        setCooldown(60)
       }
     } catch (err) {
-      setError(err?.message || 'Unable to create account. Please try again.')
+      const formatted = formatAuthError(
+        err,
+        'Unable to create account. Please try again.',
+      )
+      setError(formatted.message)
+      if (formatted.isRateLimit && formatted.retryAfterSeconds > 0) {
+        setCooldown(formatted.retryAfterSeconds)
+      }
     } finally {
+      inFlightRef.current = false
       setSubmitting(false)
     }
   }
@@ -69,6 +91,7 @@ export default function RegisterPage() {
 
       {error && (
         <div
+          role="alert"
           className="mb-4 rounded-lg px-3 py-2 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-offwhite)',
@@ -81,6 +104,7 @@ export default function RegisterPage() {
 
       {successMessage && (
         <div
+          role="status"
           className="mb-4 rounded-lg border px-3 py-2 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-subtle)',
@@ -167,11 +191,15 @@ export default function RegisterPage() {
         <motion.button
           type="submit"
           whileTap={{ scale: 0.98 }}
-          disabled={submitting}
+          disabled={submitting || cooldown > 0}
           className="mj-btn-primary flex w-full items-center justify-center gap-2 rounded-lg py-2 text-sm font-medium cursor-pointer disabled:opacity-60"
         >
           {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-          {submitting ? 'Creating account...' : 'Create account'}
+          {submitting
+            ? 'Creating account...'
+            : cooldown > 0
+              ? `Please wait ${cooldown}s...`
+              : 'Create account'}
         </motion.button>
       </form>
 

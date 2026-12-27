@@ -183,6 +183,11 @@ export default function DashboardPage() {
   const usageMetrics = usageQuery.data?.metrics || []
 
   const isOffline = dashboardQuery.isError
+  const metricsUnavailable = dashboardQuery.isError && !data
+  const dashboardErrorDetail =
+    typeof dashboardQuery.error?.response?.data?.detail === 'string'
+      ? dashboardQuery.error.response.data.detail
+      : null
   const isSyncing =
     dashboardQuery.isFetching || subscriptionQuery.isFetching || usageQuery.isFetching
   const lastUpdated = data?.updated_at
@@ -334,7 +339,9 @@ export default function DashboardPage() {
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>Unable to refresh live dashboard metrics right now.</span>
+            <span>
+              {dashboardErrorDetail || 'Unable to refresh live dashboard metrics right now.'}
+            </span>
           </div>
           <button
             type="button"
@@ -368,34 +375,55 @@ export default function DashboardPage() {
                       <span>Current Subscription</span>
                     </span>
                     <StatusBadge
-                      status={subBadgeType(subData?.status)}
+                      status={
+                        subscriptionQuery.isError && !subData
+                          ? 'failed'
+                          : subBadgeType(subData?.status)
+                      }
                       label={
-                        subData?.has_subscription
-                          ? subData.status
-                          : activePlan?.slug === 'free'
-                            ? 'Free tier'
-                            : 'Active'
+                        subscriptionQuery.isError && !subData
+                          ? 'Unavailable'
+                          : subData?.has_subscription
+                            ? subData.status
+                            : activePlan?.slug === 'free'
+                              ? 'Free tier'
+                              : 'Active'
                       }
                     />
                   </div>
-                  <div>
-                    <h2
-                      className="text-xl font-semibold tracking-tight"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {activePlan?.name || (subscriptionQuery.isLoading ? 'Loading...' : 'Free')}
-                    </h2>
-                    <p
-                      className="mt-0.5 text-xs tabular-nums"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      ৳{Number(activePlan?.monthly_price ?? 0).toLocaleString('en-US')} / month
-                      {subData?.expires_at ? ` · Expires ${formatDate(subData.expires_at)}` : ''}
-                      {subData?.remaining_days !== null && subData?.remaining_days !== undefined
-                        ? ` (${subData.remaining_days}d left)`
-                        : ''}
-                    </p>
-                  </div>
+                  {subscriptionQuery.isError && !subData ? (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }} role="alert">
+                      <span>Unable to load subscription details.</span>
+                      <button
+                        type="button"
+                        onClick={() => subscriptionQuery.refetch()}
+                        className="rounded border border-current px-2 py-0.5 text-[11px] cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : (
+                    <div>
+                      <h2
+                        className="text-xl font-semibold tracking-tight"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {activePlan?.name || (subscriptionQuery.isLoading ? 'Loading...' : '—')}
+                      </h2>
+                      <p
+                        className="mt-0.5 text-xs tabular-nums"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {activePlan
+                          ? `৳${Number(activePlan.monthly_price ?? 0).toLocaleString('en-US')} / month`
+                          : '—'}
+                        {subData?.expires_at ? ` · Expires ${formatDate(subData.expires_at)}` : ''}
+                        {subData?.remaining_days !== null && subData?.remaining_days !== undefined
+                          ? ` (${subData.remaining_days}d left)`
+                          : ''}
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -486,60 +514,68 @@ export default function DashboardPage() {
           >
             <StatCard
               label="Connected Pages"
-              value={metrics.connected_pages}
-              helper="Active verified connections"
+              value={metricsUnavailable ? '—' : metrics.connected_pages}
+              helper={metricsUnavailable ? 'Unavailable' : 'Active verified connections'}
               icon={Share2}
             />
             <StatCard
               label="Comments Received"
-              value={metrics.total_comments}
-              helper="Unique Facebook comments"
+              value={metricsUnavailable ? '—' : metrics.total_comments}
+              helper={metricsUnavailable ? 'Unavailable' : 'Unique Facebook comments'}
               icon={MessageSquare}
             />
             <StatCard
               label="Successful Replies"
-              value={metrics.successful_replies}
-              helper="Confirmed by Meta"
+              value={metricsUnavailable ? '—' : metrics.successful_replies}
+              helper={metricsUnavailable ? 'Unavailable' : 'Confirmed by Meta'}
               icon={CheckCircle2}
             />
             <StatCard
               label="Failed Replies"
-              value={metrics.failed_replies}
-              helper="Comments needing review"
+              value={metricsUnavailable ? '—' : metrics.failed_replies}
+              helper={metricsUnavailable ? 'Unavailable' : 'Comments needing review'}
               icon={AlertTriangle}
             />
             <StatCard
               label="Pending Comments"
-              value={metrics.pending_comments}
-              helper="Awaiting processing"
+              value={metricsUnavailable ? '—' : metrics.pending_comments}
+              helper={metricsUnavailable ? 'Unavailable' : 'Awaiting processing'}
               icon={Clock}
             />
             <StatCard
               label="Active Automations"
-              value={metrics.active_automations}
-              helper="Ready & enabled Pages"
+              value={metricsUnavailable ? '—' : metrics.active_automations}
+              helper={metricsUnavailable ? 'Unavailable' : 'Ready & enabled Pages'}
               icon={Zap}
             />
             <StatCard
               label="Messenger Messages"
-              value={metrics.messenger_messages}
-              helper={data?.messenger_connected ? 'Incoming messages' : 'Not yet connected'}
+              value={metricsUnavailable ? '—' : metrics.messenger_messages}
+              helper={
+                metricsUnavailable
+                  ? 'Unavailable'
+                  : data?.messenger_connected
+                    ? 'Incoming messages'
+                    : 'Not yet connected'
+              }
               icon={Inbox}
             />
             <StatCard
               label="Reply Success Rate"
-              value={`${metrics.reply_success_rate}%`}
+              value={metricsUnavailable ? '—' : `${metrics.reply_success_rate}%`}
               helper={
-                metrics.reply_attempts > 0
-                  ? `${metrics.successful_replies}/${metrics.reply_attempts} attempts`
-                  : 'No reply attempts yet'
+                metricsUnavailable
+                  ? 'Unavailable'
+                  : metrics.reply_attempts > 0
+                    ? `${metrics.successful_replies}/${metrics.reply_attempts} attempts`
+                    : 'No reply attempts yet'
               }
               icon={TrendingUp}
             />
           </motion.div>
 
           {/* Onboarding Empty State Links for New Workspace */}
-          {!hasAnyData && (
+          {!metricsUnavailable && !hasAnyData && (
             <motion.section
               variants={fadeUpItem}
               className="mj-surface flex flex-col items-start justify-between gap-4 rounded-xl p-5 sm:flex-row sm:items-center"

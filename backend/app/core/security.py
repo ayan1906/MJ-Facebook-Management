@@ -5,7 +5,7 @@ import uuid
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
-from jwt import PyJWKClient, PyJWTError
+from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWTError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -74,6 +74,12 @@ def verify_supabase_token(token: str) -> dict[str, Any]:
         )
     except HTTPException:
         raise
+    except PyJWKClientConnectionError as exc:
+        # Transient JWKS outage must return 503 (retryable), never 401 (which signs users out).
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication verification service is temporarily unreachable. Please retry.",
+        ) from exc
     except PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

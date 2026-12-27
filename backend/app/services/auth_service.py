@@ -3,8 +3,8 @@ import re
 from typing import Optional
 import uuid
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.reply_setting import ReplySetting
@@ -49,10 +49,25 @@ def sync_user_and_workspace(
         if last_login is not None and last_login.tzinfo is None:
             last_login = last_login.replace(tzinfo=timezone.utc)
         if last_login is None or (now - last_login) > LAST_LOGIN_UPDATE_INTERVAL:
-            existing_user.last_login_at = now
-            needs_commit = True
-
-        if needs_commit:
+            # Atomic conditional update avoids write-lock contention across concurrent
+            # dashboard/billing requests and never fails a read if DB is briefly busy.
+            cutoff = now - LAST_LOGIN_UPDATE_INTERVAL
+            try:
+                db.execute(
+                    update(User)
+                    .where(
+                        User.id == existing_user.id,
+                        (User.last_login_at.is_(None)) | (User.last_login_at < cutoff),
+                    )
+                    .values(last_login_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                db.commit()
+                if needs_commit:
+                    db.refresh(existing_user)
+            except SQLAlchemyError:
+                db.rollback()
+        elif needs_commit:
             db.commit()
             db.refresh(existing_user)
         return existing_user

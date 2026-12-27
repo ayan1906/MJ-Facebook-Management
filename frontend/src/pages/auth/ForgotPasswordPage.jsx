@@ -1,20 +1,32 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { motion } from 'motion/react'
 import { Loader2 } from 'lucide-react'
 import AuthLayout from '../../components/AuthLayout'
 import { useAuth } from '../../hooks/useAuth'
+import { formatAuthError } from '../../lib/authRedirect'
 
 export default function ForgotPasswordPage() {
   const { forgotPassword } = useAuth()
+  const inFlightRef = useRef(false)
 
   const [email, setEmail] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [sent, setSent] = useState(false)
+  const [cooldown, setCooldown] = useState(0)
+
+  useEffect(() => {
+    if (cooldown <= 0) return undefined
+    const timer = window.setInterval(() => {
+      setCooldown((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [cooldown])
 
   async function handleSubmit(e) {
     e.preventDefault()
+    if (inFlightRef.current || cooldown > 0) return
     setError('')
     setSent(false)
 
@@ -24,13 +36,20 @@ export default function ForgotPasswordPage() {
       return
     }
 
+    inFlightRef.current = true
     setSubmitting(true)
     try {
       await forgotPassword(trimmedEmail)
       setSent(true)
+      setCooldown(60)
     } catch (err) {
-      setError(err?.message || 'Unable to send reset email.')
+      const formatted = formatAuthError(err, 'Unable to send reset email.')
+      setError(formatted.message)
+      if (formatted.isRateLimit && formatted.retryAfterSeconds > 0) {
+        setCooldown(formatted.retryAfterSeconds)
+      }
     } finally {
+      inFlightRef.current = false
       setSubmitting(false)
     }
   }
@@ -42,6 +61,7 @@ export default function ForgotPasswordPage() {
     >
       {error && (
         <div
+          role="alert"
           className="mb-4 rounded-lg px-3 py-2 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-offwhite)',
@@ -54,6 +74,7 @@ export default function ForgotPasswordPage() {
 
       {sent && (
         <div
+          role="status"
           className="mb-4 rounded-lg border px-3 py-2 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-subtle)',
@@ -89,11 +110,15 @@ export default function ForgotPasswordPage() {
         <motion.button
           type="submit"
           whileTap={{ scale: 0.98 }}
-          disabled={submitting}
+          disabled={submitting || cooldown > 0}
           className="mj-btn-primary flex w-full items-center justify-center gap-2 rounded-lg py-2 text-sm font-medium cursor-pointer disabled:opacity-60"
         >
           {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-          {submitting ? 'Sending link...' : 'Send reset link'}
+          {submitting
+            ? 'Sending link...'
+            : cooldown > 0
+              ? `Please wait ${cooldown}s...`
+              : 'Send reset link'}
         </motion.button>
       </form>
 

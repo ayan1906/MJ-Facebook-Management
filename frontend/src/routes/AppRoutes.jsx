@@ -42,6 +42,7 @@ import AdminSettingsPage from '../pages/admin/AdminSettingsPage'
 import AdminSystemPage from '../pages/admin/AdminSystemPage'
 import AdminUsersPage from '../pages/admin/AdminUsersPage'
 import AdminWorkspacesPage from '../pages/admin/AdminWorkspacesPage'
+import AuthCallbackPage from '../pages/auth/AuthCallbackPage'
 import ForgotPasswordPage from '../pages/auth/ForgotPasswordPage'
 import LoginPage from '../pages/auth/LoginPage'
 import RegisterPage from '../pages/auth/RegisterPage'
@@ -64,6 +65,7 @@ export default function AppRoutes() {
         </Route>
 
         <Route path="/reset-password" element={<ResetPasswordPage />} />
+        <Route path="/auth/callback" element={<AuthCallbackPage />} />
         <Route path="/team/accept-invite" element={<TeamInviteAcceptPage />} />
 
         {/* Customer Admin Dashboard Routes (all 20 SaaS pages + legacy redirects) */}

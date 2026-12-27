@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AuthContext } from '../hooks/useAuth'
+import {
+  getEmailConfirmationRedirectUrl,
+  getPasswordResetRedirectUrl,
+} from '../lib/authRedirect'
 import { queryClient } from '../lib/queryClient'
 import { isSupabaseConfigured, supabase } from '../lib/supabase'
-import apiClient from '../services/api'
+import apiClient, { setOnAuthInvalidHandler } from '../services/api'
 
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(null)
@@ -11,28 +15,66 @@ export function AuthProvider({ children }) {
   const [workspace, setWorkspace] = useState(null)
   const [loading, setLoading] = useState(isSupabaseConfigured)
   const syncedUserIdRef = useRef(null)
+  const syncedProfileRef = useRef(null)
+  const syncInFlightRef = useRef(null)
 
-  const syncBackendProfile = useCallback(async (activeSession) => {
+  const clearLocalAuth = useCallback(() => {
+    syncedUserIdRef.current = null
+    syncedProfileRef.current = null
+    syncInFlightRef.current = null
+    queryClient.clear()
+    setSession(null)
+    setUser(null)
+    setAppUser(null)
+    setWorkspace(null)
+  }, [])
+
+  const syncBackendProfile = useCallback(async (activeSession, { force = false } = {}) => {
     if (!activeSession?.access_token) {
       syncedUserIdRef.current = null
+      syncedProfileRef.current = null
       setAppUser(null)
       setWorkspace(null)
       return null
     }
-    try {
-      const { data } = await apiClient.get('/api/v1/auth/me', {
+    const targetUserId = activeSession.user?.id || null
+    if (
+      !force &&
+      targetUserId &&
+      syncedUserIdRef.current === targetUserId &&
+      syncedProfileRef.current
+    ) {
+      return syncedProfileRef.current
+    }
+    if (!force && syncInFlightRef.current?.userId === targetUserId) {
+      return syncInFlightRef.current.promise
+    }
+
+    const promise = apiClient
+      .get('/api/v1/auth/me', {
         headers: {
           Authorization: `Bearer ${activeSession.access_token}`,
         },
       })
-      syncedUserIdRef.current = activeSession.user?.id || null
-      setAppUser(data?.user || null)
-      setWorkspace(data?.workspace || null)
-      return data
-    } catch {
-      // Keep Supabase session active even if backend API is temporarily unreachable
-      return null
-    }
+      .then(({ data }) => {
+        if (syncInFlightRef.current?.promise !== promise) {
+          return data
+        }
+        syncedUserIdRef.current = targetUserId
+        syncedProfileRef.current = data || null
+        setAppUser(data?.user || null)
+        setWorkspace(data?.workspace || null)
+        return data
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (syncInFlightRef.current?.promise === promise) {
+          syncInFlightRef.current = null
+        }
+      })
+
+    syncInFlightRef.current = { userId: targetUserId, promise }
+    return promise
   }, [])
 
   useEffect(() => {
@@ -42,11 +84,17 @@ export function AuthProvider({ children }) {
 
     let mounted = true
 
+    setOnAuthInvalidHandler(() => {
+      if (!mounted) return
+      supabase.auth.signOut().catch(() => {})
+      clearLocalAuth()
+    })
+
     supabase.auth.getSession().then(async ({ data: { session: initialSession } }) => {
       if (!mounted) return
       setSession(initialSession)
       setUser(initialSession?.user || null)
-      if (initialSession) {
+      if (initialSession && syncedUserIdRef.current !== initialSession.user?.id) {
         await syncBackendProfile(initialSession)
       }
       if (mounted) setLoading(false)
@@ -54,7 +102,7 @@ export function AuthProvider({ children }) {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, nextSession) => {
+    } = supabase.auth.onAuthStateChange(async (event, nextSession) => {
       if (!mounted) return
       setSession(nextSession)
       setUser(nextSession?.user || null)
@@ -62,23 +110,25 @@ export function AuthProvider({ children }) {
         if (syncedUserIdRef.current && syncedUserIdRef.current !== nextSession.user?.id) {
           queryClient.clear()
         }
-        if (syncedUserIdRef.current !== nextSession.user?.id) {
+        // Only sync on new user identity (skip redundant TOKEN_REFRESHED / INITIAL_SESSION calls).
+        if (
+          event !== 'TOKEN_REFRESHED' &&
+          syncedUserIdRef.current !== nextSession.user?.id
+        ) {
           await syncBackendProfile(nextSession)
         }
       } else {
-        syncedUserIdRef.current = null
-        queryClient.clear()
-        setAppUser(null)
-        setWorkspace(null)
+        clearLocalAuth()
       }
       setLoading(false)
     })
 
     return () => {
       mounted = false
+      setOnAuthInvalidHandler(null)
       subscription.unsubscribe()
     }
-  }, [syncBackendProfile])
+  }, [clearLocalAuth, syncBackendProfile])
 
   async function login(email, password) {
     if (!supabase) {
@@ -101,6 +151,7 @@ export function AuthProvider({ children }) {
       email,
       password,
       options: {
+        emailRedirectTo: getEmailConfirmationRedirectUrl(),
         data: {
           full_name: fullName || '',
         },
@@ -113,24 +164,34 @@ export function AuthProvider({ children }) {
     return data
   }
 
+  async function resendConfirmationEmail(email) {
+    if (!supabase) {
+      throw new Error('Authentication service is not configured.')
+    }
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email,
+      options: {
+        emailRedirectTo: getEmailConfirmationRedirectUrl(),
+      },
+    })
+    if (error) throw error
+  }
+
   async function logout() {
     if (supabase) {
-      await supabase.auth.signOut()
+      await supabase.auth.signOut().catch(() => {})
     }
-    syncedUserIdRef.current = null
-    queryClient.clear()
-    setSession(null)
-    setUser(null)
-    setAppUser(null)
-    setWorkspace(null)
+    clearLocalAuth()
   }
 
   async function forgotPassword(email) {
     if (!supabase) {
       throw new Error('Authentication service is not configured.')
     }
-    const redirectTo = `${window.location.origin}/reset-password`
-    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo })
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: getPasswordResetRedirectUrl(),
+    })
     if (error) throw error
   }
 
@@ -147,6 +208,10 @@ export function AuthProvider({ children }) {
     const { data } = await apiClient.patch('/api/v1/auth/me', payload)
     if (data?.user) setAppUser(data.user)
     if (data?.workspace) setWorkspace(data.workspace)
+    if (data && session?.user?.id) {
+      syncedUserIdRef.current = session.user.id
+      syncedProfileRef.current = data
+    }
     return data
   }
 
@@ -162,11 +227,12 @@ export function AuthProvider({ children }) {
         isConfigured: isSupabaseConfigured,
         login,
         register,
+        resendConfirmationEmail,
         logout,
         forgotPassword,
         resetPassword,
         updateProfile,
-        refreshProfile: () => syncBackendProfile(session),
+        refreshProfile: () => syncBackendProfile(session, { force: true }),
       }}
     >
       {children}

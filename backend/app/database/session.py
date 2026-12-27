@@ -22,13 +22,17 @@ def _normalize_database_url(url: str) -> str:
 
 _database_url = _normalize_database_url(settings.database_url) if settings.is_database_configured else ""
 
+_is_postgres = _database_url.startswith("postgresql")
+
 engine = (
     create_engine(
         _database_url,
         pool_pre_ping=True,
-        pool_size=5,
-        max_overflow=10,
+        pool_size=3,
+        max_overflow=5,
         pool_recycle=300,
+        pool_timeout=15,
+        connect_args={"connect_timeout": 10} if _is_postgres else {},
     )
     if _database_url
     else None
