@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion } from 'motion/react'
-import { Eye, EyeOff, Loader2 } from 'lucide-react'
-import AuthLayout from '../../components/AuthLayout'
+import { ArrowRight, Eye, EyeOff, Loader2, Lock, Mail, User } from 'lucide-react'
 import { useAuth } from '../../hooks/useAuth'
 import { formatAuthError } from '../../lib/authRedirect'
 
@@ -72,13 +71,31 @@ export default function RegisterPage() {
   }
 
   return (
-    <AuthLayout
-      title="Create your MJ account"
-      subtitle="Set up your workspace for Facebook Page automation."
-    >
+    <div>
+      <div className="mb-7">
+        <p
+          className="mb-2 text-[11px] font-medium"
+          style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
+        >
+          New workspace
+        </p>
+        <h1
+          className="text-2xl font-medium tracking-tight"
+          style={{ color: 'var(--text-primary)' }}
+        >
+          Create your account
+        </h1>
+        <p
+          className="mt-1.5 text-[13px] leading-relaxed"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          Set up your workspace for Facebook Page management
+        </p>
+      </div>
+
       {!isConfigured && (
         <div
-          className="mb-4 rounded-lg border px-3 py-2 text-xs"
+          className="mb-4 rounded-lg border px-3 py-2.5 text-xs"
           style={{
             backgroundColor: 'var(--bg-subtle)',
             borderColor: 'var(--border-strong)',
@@ -92,7 +109,7 @@ export default function RegisterPage() {
       {error && (
         <div
           role="alert"
-          className="mb-4 rounded-lg px-3 py-2 text-xs font-medium"
+          className="mb-4 rounded-lg px-3.5 py-2.5 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-offwhite)',
             color: 'var(--text-on-offwhite)',
@@ -105,7 +122,7 @@ export default function RegisterPage() {
       {successMessage && (
         <div
           role="status"
-          className="mb-4 rounded-lg border px-3 py-2 text-xs font-medium"
+          className="mb-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-subtle)',
             borderColor: 'var(--border-strong)',
@@ -123,17 +140,25 @@ export default function RegisterPage() {
             className="mb-1.5 block text-xs font-medium"
             style={{ color: 'var(--text-secondary)' }}
           >
-            Full Name
+            Full name
           </label>
-          <input
-            id="register-name"
-            type="text"
-            autoComplete="name"
-            value={fullName}
-            onChange={(e) => setFullName(e.target.value)}
-            placeholder="Your name"
-            className="mj-input w-full rounded-lg px-3 py-2 text-sm"
-          />
+          <div className="relative">
+            <User
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2"
+              strokeWidth={1.5}
+              style={{ color: 'var(--text-muted)' }}
+              aria-hidden="true"
+            />
+            <input
+              id="register-name"
+              type="text"
+              autoComplete="name"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder="Your name"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+            />
+          </div>
         </div>
 
         <div>
@@ -142,18 +167,26 @@ export default function RegisterPage() {
             className="mb-1.5 block text-xs font-medium"
             style={{ color: 'var(--text-secondary)' }}
           >
-            Email
+            Email address
           </label>
-          <input
-            id="register-email"
-            type="email"
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@company.com"
-            required
-            className="mj-input w-full rounded-lg px-3 py-2 text-sm"
-          />
+          <div className="relative">
+            <Mail
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2"
+              strokeWidth={1.5}
+              style={{ color: 'var(--text-muted)' }}
+              aria-hidden="true"
+            />
+            <input
+              id="register-email"
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@company.com"
+              required
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+            />
+          </div>
         </div>
 
         <div>
@@ -165,6 +198,12 @@ export default function RegisterPage() {
             Password
           </label>
           <div className="relative">
+            <Lock
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2"
+              strokeWidth={1.5}
+              style={{ color: 'var(--text-muted)' }}
+              aria-hidden="true"
+            />
             <input
               id="register-password"
               type={showPassword ? 'text' : 'password'}
@@ -174,45 +213,60 @@ export default function RegisterPage() {
               placeholder="Minimum 6 characters"
               minLength={6}
               required
-              className="mj-input w-full rounded-lg py-2 pl-3 pr-9 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-10 text-sm"
             />
             <button
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-2.5 top-2.5 cursor-pointer"
+              className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
               style={{ color: 'var(--text-muted)' }}
             >
-              {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              {showPassword ? (
+                <EyeOff className="h-4 w-4" strokeWidth={1.5} />
+              ) : (
+                <Eye className="h-4 w-4" strokeWidth={1.5} />
+              )}
             </button>
           </div>
+          <p className="mt-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            Use at least 6 characters for your account password
+          </p>
         </div>
 
         <motion.button
           type="submit"
-          whileTap={{ scale: 0.98 }}
+          whileTap={{ scale: 0.99 }}
           disabled={submitting || cooldown > 0}
-          className="mj-btn-primary flex w-full items-center justify-center gap-2 rounded-lg py-2 text-sm font-medium cursor-pointer disabled:opacity-60"
+          className="mj-btn-primary mt-2 flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg text-sm font-medium disabled:opacity-60"
         >
-          {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-          {submitting
-            ? 'Creating account...'
-            : cooldown > 0
-              ? `Please wait ${cooldown}s...`
-              : 'Create account'}
+          {submitting && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
+          <span>
+            {submitting
+              ? 'Creating account...'
+              : cooldown > 0
+                ? `Please wait ${cooldown}s`
+                : 'Create account'}
+          </span>
+          {!submitting && cooldown <= 0 && (
+            <ArrowRight className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+          )}
         </motion.button>
       </form>
 
-      <p className="mt-5 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-        Already have an account?{' '}
+      <div
+        className="mt-6 flex items-center justify-between border-t pt-5 text-xs"
+        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+      >
+        <span>Already have an account?</span>
         <Link
           to="/login"
-          className="font-medium hover:underline"
+          className="font-medium transition-colors hover:underline"
           style={{ color: 'var(--text-primary)' }}
         >
           Sign in
         </Link>
-      </p>
-    </AuthLayout>
+      </div>
+    </div>
   )
 }

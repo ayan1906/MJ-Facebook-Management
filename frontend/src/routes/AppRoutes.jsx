@@ -1,4 +1,5 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import AuthSplitShell from '../components/AuthSplitShell'
 import {
   ProtectedRoute,
   PublicOnlyRoute,
@@ -43,9 +44,6 @@ import AdminSystemPage from '../pages/admin/AdminSystemPage'
 import AdminUsersPage from '../pages/admin/AdminUsersPage'
 import AdminWorkspacesPage from '../pages/admin/AdminWorkspacesPage'
 import AuthCallbackPage from '../pages/auth/AuthCallbackPage'
-import ForgotPasswordPage from '../pages/auth/ForgotPasswordPage'
-import LoginPage from '../pages/auth/LoginPage'
-import RegisterPage from '../pages/auth/RegisterPage'
 import ResetPasswordPage from '../pages/auth/ResetPasswordPage'
 import DataDeletionPage from '../pages/legal/DataDeletionPage'
 import PrivacyPolicyPage from '../pages/legal/PrivacyPolicyPage'
@@ -59,9 +57,11 @@ export default function AppRoutes() {
         <Route path="/data-deletion" element={<DataDeletionPage />} />
 
         <Route element={<PublicOnlyRoute />}>
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="/register" element={<RegisterPage />} />
-          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route element={<AuthSplitShell />}>
+            <Route path="/login" element={null} />
+            <Route path="/register" element={null} />
+            <Route path="/forgot-password" element={null} />
+          </Route>
         </Route>
 
         <Route path="/reset-password" element={<ResetPasswordPage />} />

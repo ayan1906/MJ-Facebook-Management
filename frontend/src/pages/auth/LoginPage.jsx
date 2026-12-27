@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { motion } from 'motion/react'
-import { Eye, EyeOff, Loader2 } from 'lucide-react'
-import AuthLayout from '../../components/AuthLayout'
+import { ArrowRight, Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react'
 import { useAuth } from '../../hooks/useAuth'
 import { formatAuthError } from '../../lib/authRedirect'
 
@@ -98,13 +97,31 @@ export default function LoginPage() {
   }
 
   return (
-    <AuthLayout
-      title="Sign in to MJ"
-      subtitle="Enter your email and password to access your workspace."
-    >
+    <div>
+      <div className="mb-7">
+        <p
+          className="mb-2 text-[11px] font-medium"
+          style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
+        >
+          Sign in
+        </p>
+        <h1
+          className="text-2xl font-medium tracking-tight"
+          style={{ color: 'var(--text-primary)' }}
+        >
+          Sign in to MJ
+        </h1>
+        <p
+          className="mt-1.5 text-[13px] leading-relaxed"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          Enter your email and password to open your workspace
+        </p>
+      </div>
+
       {!isConfigured && (
         <div
-          className="mb-4 rounded-lg border px-3 py-2 text-xs"
+          className="mb-4 rounded-lg border px-3 py-2.5 text-xs"
           style={{
             backgroundColor: 'var(--bg-subtle)',
             borderColor: 'var(--border-strong)',
@@ -118,7 +135,7 @@ export default function LoginPage() {
       {error && (
         <div
           role="alert"
-          className="mb-4 space-y-2 rounded-lg px-3 py-2.5 text-xs font-medium"
+          className="mb-4 space-y-2 rounded-lg px-3.5 py-2.5 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-offwhite)',
             color: 'var(--text-on-offwhite)',
@@ -130,7 +147,7 @@ export default function LoginPage() {
               type="button"
               disabled={resending || cooldown > 0}
               onClick={handleResendConfirmation}
-              className="rounded border border-current px-2.5 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-60"
+              className="cursor-pointer rounded border border-current px-2.5 py-1 text-[11px] font-medium transition-opacity disabled:opacity-60"
             >
               {resending
                 ? 'Sending...'
@@ -145,7 +162,7 @@ export default function LoginPage() {
       {notice && (
         <div
           role="status"
-          className="mb-4 rounded-lg border px-3 py-2 text-xs font-medium"
+          className="mb-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium"
           style={{
             backgroundColor: 'var(--bg-subtle)',
             borderColor: 'var(--border-strong)',
@@ -163,18 +180,26 @@ export default function LoginPage() {
             className="mb-1.5 block text-xs font-medium"
             style={{ color: 'var(--text-secondary)' }}
           >
-            Email
+            Email address
           </label>
-          <input
-            id="login-email"
-            type="email"
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@company.com"
-            required
-            className="mj-input w-full rounded-lg px-3 py-2 text-sm"
-          />
+          <div className="relative">
+            <Mail
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2"
+              strokeWidth={1.5}
+              style={{ color: 'var(--text-muted)' }}
+              aria-hidden="true"
+            />
+            <input
+              id="login-email"
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@company.com"
+              required
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-3 text-sm"
+            />
+          </div>
         </div>
 
         <div>
@@ -188,60 +213,78 @@ export default function LoginPage() {
             </label>
             <Link
               to="/forgot-password"
-              className="text-[11px] font-medium hover:underline"
+              className="text-xs font-medium transition-colors hover:underline"
               style={{ color: 'var(--text-muted)' }}
             >
               Forgot password?
             </Link>
           </div>
           <div className="relative">
+            <Lock
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2"
+              strokeWidth={1.5}
+              style={{ color: 'var(--text-muted)' }}
+              aria-hidden="true"
+            />
             <input
               id="login-password"
               type={showPassword ? 'text' : 'password'}
               autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
+              placeholder="Enter password"
               required
-              className="mj-input w-full rounded-lg py-2 pl-3 pr-9 text-sm"
+              className="mj-input h-11 w-full rounded-lg pl-9 pr-10 text-sm"
             />
             <button
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-2.5 top-2.5 cursor-pointer"
+              className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md transition-colors hover:opacity-80"
               style={{ color: 'var(--text-muted)' }}
             >
-              {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              {showPassword ? (
+                <EyeOff className="h-4 w-4" strokeWidth={1.5} />
+              ) : (
+                <Eye className="h-4 w-4" strokeWidth={1.5} />
+              )}
             </button>
           </div>
         </div>
 
         <motion.button
           type="submit"
-          whileTap={{ scale: 0.98 }}
+          whileTap={{ scale: 0.99 }}
           disabled={submitting || cooldown > 0}
-          className="mj-btn-primary flex w-full items-center justify-center gap-2 rounded-lg py-2 text-sm font-medium cursor-pointer disabled:opacity-60"
+          className="mj-btn-primary mt-2 flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg text-sm font-medium disabled:opacity-60"
         >
-          {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-          {submitting
-            ? 'Signing in...'
-            : cooldown > 0
-              ? `Please wait ${cooldown}s...`
-              : 'Sign in'}
+          {submitting && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
+          <span>
+            {submitting
+              ? 'Signing in...'
+              : cooldown > 0
+                ? `Please wait ${cooldown}s`
+                : 'Sign in'}
+          </span>
+          {!submitting && cooldown <= 0 && (
+            <ArrowRight className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+          )}
         </motion.button>
       </form>
 
-      <p className="mt-5 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-        Don&apos;t have an account?{' '}
+      <div
+        className="mt-6 flex items-center justify-between border-t pt-5 text-xs"
+        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+      >
+        <span>Don&apos;t have an account?</span>
         <Link
           to="/register"
-          className="font-medium hover:underline"
+          className="font-medium transition-colors hover:underline"
           style={{ color: 'var(--text-primary)' }}
         >
           Create account
         </Link>
-      </p>
-    </AuthLayout>
+      </div>
+    </div>
   )
 }
