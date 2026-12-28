@@ -23,8 +23,10 @@ from app.core.security import get_current_user
 from app.database.session import get_db
 from app.integrations.meta_graph import (
     MetaGraphError,
+    delete_facebook_page_post,
     publish_facebook_page_media_upload,
     publish_facebook_page_post,
+    update_facebook_page_post,
 )
 from app.models.facebook_page import FacebookPage
 from app.models.scheduled_post import SCHEDULED_POST_STATUSES, ScheduledPost
@@ -782,6 +784,9 @@ def update_scheduled_post(
         )
 
     fields = payload.model_fields_set
+    previous_content = post.content
+    previous_scheduled_for = ensure_utc(post.scheduled_for) if post.scheduled_for else None
+
     if "facebook_page_id" in fields:
         page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
         post.facebook_page_id = page.id if page is not None else None
@@ -809,9 +814,41 @@ def update_scheduled_post(
             )
         post.status = next_status
 
+    updated_on_facebook = False
+    if post.meta_post_id and post.facebook_page_id:
+        content_changed = post.content != previous_content
+        next_scheduled_utc = ensure_utc(post.scheduled_for) if post.scheduled_for else None
+        sched_changed = (
+            post.status == "scheduled"
+            and next_scheduled_utc is not None
+            and next_scheduled_utc != previous_scheduled_for
+        )
+        if content_changed or sched_changed:
+            page = _verify_page_ownership(db, ctx.workspace_id, post.facebook_page_id)
+            if page is not None:
+                page_token = _validate_page_for_publish(page)
+                try:
+                    update_facebook_page_post(
+                        post.meta_post_id,
+                        page_token,
+                        message=post.content if content_changed else None,
+                        scheduled_publish_time=(
+                            int(next_scheduled_utc.timestamp()) if sched_changed else None
+                        ),
+                    )
+                    updated_on_facebook = True
+                except MetaGraphError as exc:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Unable to update post on Facebook: {exc}",
+                    ) from exc
+
     db.commit()
     db.refresh(post)
-    return _serialize_scheduled_post(post)
+    out = _serialize_scheduled_post(post)
+    out["updated_on_facebook"] = updated_on_facebook
+    return out
 
 
 @router.delete("/{post_id}")
@@ -820,7 +857,7 @@ def delete_scheduled_post(
     ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Delete an existing scheduled post (allowed even when at the monthly quota limit)."""
+    """Delete an existing post record and delete it from Facebook when published/scheduled there."""
     post = db.scalar(
         select(ScheduledPost).where(
             ScheduledPost.id == post_id,
@@ -832,6 +869,43 @@ def delete_scheduled_post(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scheduled post not found.",
         )
+
+    deleted_on_facebook = False
+    facebook_warning: Optional[str] = None
+    if post.meta_post_id and post.facebook_page_id:
+        page = db.scalar(
+            select(FacebookPage).where(
+                FacebookPage.id == post.facebook_page_id,
+                FacebookPage.workspace_id == ctx.workspace_id,
+            )
+        )
+        if page is not None and page.is_connected and page.encrypted_page_access_token:
+            try:
+                page_token = decrypt_token(page.encrypted_page_access_token)
+                delete_facebook_page_post(post.meta_post_id, page_token)
+                deleted_on_facebook = True
+            except MetaGraphError as exc:
+                # Code 100 means the post was already deleted directly on Facebook.
+                if exc.code == 100:
+                    facebook_warning = "Post was already removed on Facebook."
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Unable to delete post from Facebook: {exc}",
+                    ) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Unable to decrypt stored Facebook Page token to delete post.",
+                ) from exc
+        else:
+            facebook_warning = "Facebook Page is disconnected; removed locally only."
+
     db.delete(post)
     db.commit()
-    return {"deleted": True, "id": str(post_id)}
+    return {
+        "deleted": True,
+        "id": str(post_id),
+        "deleted_on_facebook": deleted_on_facebook,
+        "facebook_warning": facebook_warning,
+    }

@@ -855,6 +855,45 @@ def delete_facebook_page_post(fb_post_id: str, page_access_token: str) -> bool:
     return bool(data.get("success", True))
 
 
+def update_facebook_page_post(
+    fb_post_id: str,
+    page_access_token: str,
+    *,
+    message: str | None = None,
+    scheduled_publish_time: int | None = None,
+) -> dict[str, Any]:
+    """Update a Facebook Page post caption (or scheduled_publish_time) via Graph API."""
+    cleaned_post_id = (fb_post_id or "").strip()
+    if not cleaned_post_id or not page_access_token:
+        raise MetaGraphError("Post ID and Page access token are required.", category="invalid_request")
+
+    form_data: dict[str, str] = {"access_token": page_access_token}
+    if message is not None:
+        form_data["message"] = message.strip()
+    if scheduled_publish_time is not None:
+        form_data["scheduled_publish_time"] = str(int(scheduled_publish_time))
+
+    if len(form_data) == 1:
+        return {"success": True}
+
+    url = f"{_graph_base_url()}/{cleaned_post_id}"
+    try:
+        resp = _get_shared_http_client().post(url, data=form_data)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        raise MetaGraphError(
+            "Unable to reach Meta while updating the Facebook post.",
+            category="temporary_error",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise MetaGraphError(
+            "Meta update request timed out. Please verify the post on Facebook.",
+            category="ambiguous_timeout",
+        ) from exc
+
+    data = _raise_for_meta_error(resp, "Failed to update Facebook Page post.")
+    return {"success": bool(data.get("success", True))}
+
+
 def publish_facebook_page_media_upload(
     fb_page_id: str,
     page_access_token: str,

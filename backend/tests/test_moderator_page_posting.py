@@ -643,3 +643,68 @@ def test_publish_media_upload_image_video_and_validation(mod_env, monkeypatch):
         now=later_dt + timedelta(minutes=5),
     )
     assert stats["claimed"] == 0
+
+
+def test_edit_and_delete_post_sync_with_facebook(mod_env, monkeypatch):
+    client = mod_env["client"]
+    SessionLocal = mod_env["SessionLocal"]
+    owner = mod_env["create_user"]("sync-owner@brand.test", "Sync Owner", plan_slug="pro")
+
+    with SessionLocal() as db:
+        page = FacebookPage(
+            workspace_id=owner["workspace_id"],
+            connected_by_user_id=owner["user_id"],
+            fb_page_id="fb_sync_page",
+            name="Sync Page",
+            encrypted_page_access_token=encrypt_token("EAAB_SYNC_TOKEN"),
+            granted_permissions=json.dumps(["pages_show_list", "pages_manage_posts"]),
+            connection_status="connected",
+            is_connected=True,
+            token_is_valid=True,
+        )
+        db.add(page)
+        db.commit()
+        page_id = str(page.id)
+
+    monkeypatch.setattr(
+        "app.api.v1.scheduled_posts.publish_facebook_page_post",
+        lambda *_a, **_kw: {"meta_post_id": "fb_sync_page_777", "raw_id": "777"},
+    )
+    r_pub = client.post(
+        "/api/v1/scheduled-posts/publish-now",
+        json={"facebook_page_id": page_id, "content": "Original caption"},
+        headers=owner["headers"],
+    )
+    assert r_pub.status_code == 201
+    post_id = r_pub.json()["id"]
+
+    updated_calls = []
+    deleted_calls = []
+
+    monkeypatch.setattr(
+        "app.api.v1.scheduled_posts.update_facebook_page_post",
+        lambda fb_id, _tok, *, message=None, scheduled_publish_time=None: (
+            updated_calls.append((fb_id, message, scheduled_publish_time)) or {"success": True}
+        ),
+    )
+    monkeypatch.setattr(
+        "app.api.v1.scheduled_posts.delete_facebook_page_post",
+        lambda fb_id, _tok: (deleted_calls.append(fb_id) or True),
+    )
+
+    # Editing caption syncs to Facebook
+    r_patch = client.patch(
+        f"/api/v1/scheduled-posts/{post_id}",
+        json={"content": "Updated caption on FB"},
+        headers=owner["headers"],
+    )
+    assert r_patch.status_code == 200
+    assert r_patch.json()["updated_on_facebook"] is True
+    assert updated_calls == [("fb_sync_page_777", "Updated caption on FB", None)]
+
+    # Deleting post deletes on Facebook too
+    r_del = client.delete(f"/api/v1/scheduled-posts/{post_id}", headers=owner["headers"])
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+    assert r_del.json()["deleted_on_facebook"] is True
+    assert deleted_calls == ["fb_sync_page_777"]
