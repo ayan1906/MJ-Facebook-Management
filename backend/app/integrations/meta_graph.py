@@ -1004,4 +1004,30 @@ def publish_facebook_page_media_upload(
     return {"meta_post_id": post_id, "raw_id": raw_id, "media_url": hosted_url}
 
 
+def list_facebook_page_scheduled_post_ids(
+    fb_page_id: str,
+    page_access_token: str,
+) -> set[str]:
+    """Return IDs (both full and post-suffix forms) of posts still scheduled on Meta."""
+    cleaned_page_id = (fb_page_id or "").strip()
+    if not cleaned_page_id or not page_access_token:
+        raise MetaGraphError("Facebook Page ID and token are required.", category="invalid_request")
+
+    data = _get_json_with_retry(
+        f"{_graph_base_url()}/{cleaned_page_id}/scheduled_posts",
+        {"fields": "id", "limit": 100, "access_token": page_access_token},
+        "Failed to list scheduled Facebook Page posts.",
+        retries=0,
+    )
+    ids: set[str] = set()
+    for row in data.get("data") or []:
+        raw_id = str(row.get("id") or "").strip()
+        if not raw_id:
+            continue
+        ids.add(raw_id)
+        if "_" in raw_id:
+            ids.add(raw_id.split("_", 1)[1])
+    return ids
+
+
 

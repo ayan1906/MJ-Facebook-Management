@@ -24,6 +24,7 @@ from app.database.session import get_db
 from app.integrations.meta_graph import (
     MetaGraphError,
     delete_facebook_page_post,
+    list_facebook_page_scheduled_post_ids,
     publish_facebook_page_media_upload,
     publish_facebook_page_post,
     update_facebook_page_post,
@@ -335,6 +336,57 @@ def _serialize_scheduled_post(post: ScheduledPost) -> dict[str, Any]:
     }
 
 
+def _sync_due_native_scheduled_posts(db: Session, workspace_id: uuid.UUID) -> int:
+    """Flip due Meta-natively-scheduled posts to 'published' once Meta releases them."""
+    now_utc = datetime.now(timezone.utc)
+    due_posts = list(
+        db.scalars(
+            select(ScheduledPost)
+            .options(joinedload(ScheduledPost.facebook_page))
+            .where(
+                ScheduledPost.workspace_id == workspace_id,
+                ScheduledPost.status == "scheduled",
+                ScheduledPost.meta_post_id.isnot(None),
+                ScheduledPost.scheduled_for <= now_utc,
+            )
+            .order_by(ScheduledPost.scheduled_for.asc())
+            .limit(25)
+        ).all()
+    )
+    if not due_posts:
+        return 0
+
+    posts_by_page: dict[uuid.UUID, list[ScheduledPost]] = {}
+    for post in due_posts:
+        if post.facebook_page_id is None:
+            continue
+        posts_by_page.setdefault(post.facebook_page_id, []).append(post)
+
+    changed = 0
+    for page_posts in posts_by_page.values():
+        page = page_posts[0].facebook_page
+        if page is None or not page.is_connected or not page.encrypted_page_access_token:
+            continue
+        try:
+            page_token = decrypt_token(page.encrypted_page_access_token)
+            still_scheduled = list_facebook_page_scheduled_post_ids(page.fb_page_id, page_token)
+        except (MetaGraphError, Exception):
+            # Transient error or invalid token: keep current state and retry on next poll.
+            continue
+
+        for post in page_posts:
+            meta_id = (post.meta_post_id or "").strip()
+            meta_suffix = meta_id.split("_", 1)[1] if "_" in meta_id else meta_id
+            if meta_id and meta_id not in still_scheduled and meta_suffix not in still_scheduled:
+                post.status = "published"
+                post.published_at = ensure_utc(post.scheduled_for) or now_utc
+                changed += 1
+
+    if changed:
+        db.commit()
+    return changed
+
+
 @router.get("")
 def list_scheduled_posts(
     status_filter: Optional[str] = Query(default=None, alias="status"),
@@ -346,6 +398,7 @@ def list_scheduled_posts(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """List scheduled posts strictly scoped to the authenticated workspace."""
+    _sync_due_native_scheduled_posts(db, current_user.workspace_id)
     stmt = (
         select(ScheduledPost)
         .options(joinedload(ScheduledPost.facebook_page))

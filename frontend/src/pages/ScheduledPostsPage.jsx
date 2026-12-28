@@ -87,6 +87,8 @@ export default function ScheduledPostsPage() {
         { signal },
       ),
     staleTime: STALE_TIME.LIST,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
   })
 
   const pagesQuery = useQuery({
@@ -99,6 +101,8 @@ export default function ScheduledPostsPage() {
     queryKey: ['customer', user?.id, 'billing-usage'],
     queryFn: ({ signal }) => billingApi.getUsage({ signal }),
     staleTime: STALE_TIME.LIST,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
   })
 
   function invalidateAll() {

@@ -708,3 +708,67 @@ def test_edit_and_delete_post_sync_with_facebook(mod_env, monkeypatch):
     assert r_del.json()["deleted"] is True
     assert r_del.json()["deleted_on_facebook"] is True
     assert deleted_calls == ["fb_sync_page_777"]
+
+
+def test_sync_due_native_scheduled_posts_marks_uploaded(mod_env, monkeypatch):
+    from app.models.scheduled_post import ScheduledPost
+
+    client = mod_env["client"]
+    SessionLocal = mod_env["SessionLocal"]
+    owner = mod_env["create_user"]("due-owner@brand.test", "Due Owner", plan_slug="pro")
+    past_dt = datetime.now(timezone.utc) - timedelta(minutes=5)
+
+    with SessionLocal() as db:
+        page = FacebookPage(
+            workspace_id=owner["workspace_id"],
+            connected_by_user_id=owner["user_id"],
+            fb_page_id="fb_due_page",
+            name="Due Page",
+            encrypted_page_access_token=encrypt_token("EAAB_DUE_TOKEN"),
+            granted_permissions=json.dumps(["pages_show_list", "pages_manage_posts"]),
+            connection_status="connected",
+            is_connected=True,
+            token_is_valid=True,
+        )
+        db.add(page)
+        db.flush()
+        released_post = ScheduledPost(
+            workspace_id=owner["workspace_id"],
+            facebook_page_id=page.id,
+            created_by_user_id=owner["user_id"],
+            content="Released by Meta",
+            scheduled_for=past_dt,
+            status="scheduled",
+            meta_post_id="122106479451592703",
+        )
+        still_waiting_post = ScheduledPost(
+            workspace_id=owner["workspace_id"],
+            facebook_page_id=page.id,
+            created_by_user_id=owner["user_id"],
+            content="Still waiting on Meta",
+            scheduled_for=past_dt,
+            status="scheduled",
+            meta_post_id="999999999999",
+        )
+        db.add_all([released_post, still_waiting_post])
+        db.commit()
+        released_id = str(released_post.id)
+        waiting_id = str(still_waiting_post.id)
+
+    # Meta reports only 999999999999 is still in /scheduled_posts (full page_post format)
+    monkeypatch.setattr(
+        "app.api.v1.scheduled_posts.list_facebook_page_scheduled_post_ids",
+        lambda _page_id, _tok: {"fb_due_page_999999999999", "999999999999"},
+    )
+
+    r_pub = client.get("/api/v1/scheduled-posts?status=published", headers=owner["headers"])
+    assert r_pub.status_code == 200
+    pub_ids = [row["id"] for row in r_pub.json()["items"]]
+    assert released_id in pub_ids
+    assert waiting_id not in pub_ids
+
+    r_sched = client.get("/api/v1/scheduled-posts?status=scheduled", headers=owner["headers"])
+    assert r_sched.status_code == 200
+    sched_ids = [row["id"] for row in r_sched.json()["items"]]
+    assert waiting_id in sched_ids
+    assert released_id not in sched_ids
