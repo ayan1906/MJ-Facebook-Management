@@ -922,8 +922,40 @@ def publish_facebook_page_media_upload(
         ) from exc
 
     data = _raise_for_meta_error(resp, f"Failed to publish {media_kind} to Facebook Page.")
-    post_id = str(data.get("post_id") or data.get("id") or "").strip()
-    return {"meta_post_id": post_id or None, "raw_id": str(data.get("id") or "").strip() or None}
+    raw_id = str(data.get("id") or "").strip() or None
+    post_id = str(data.get("post_id") or raw_id or "").strip() or None
+
+    # Best-effort lookup of Meta's hosted media URL so Media Library can preview real uploads.
+    hosted_url: str | None = None
+    if raw_id:
+        try:
+            if media_kind == "image":
+                meta = _get_json_with_retry(
+                    f"{_graph_base_url()}/{raw_id}",
+                    {"fields": "images,picture", "access_token": page_access_token},
+                    "Failed to read uploaded photo metadata.",
+                    retries=0,
+                )
+                imgs = meta.get("images") if isinstance(meta.get("images"), list) else []
+                if imgs and isinstance(imgs[0], dict) and imgs[0].get("source"):
+                    hosted_url = str(imgs[0]["source"]).strip()
+                elif meta.get("picture"):
+                    hosted_url = str(meta["picture"]).strip()
+            elif media_kind == "video":
+                meta = _get_json_with_retry(
+                    f"{_graph_base_url()}/{raw_id}",
+                    {"fields": "source,picture", "access_token": page_access_token},
+                    "Failed to read uploaded video metadata.",
+                    retries=0,
+                )
+                if meta.get("source"):
+                    hosted_url = str(meta["source"]).strip()
+                elif meta.get("picture"):
+                    hosted_url = str(meta["picture"]).strip()
+        except MetaGraphError:
+            hosted_url = None
+
+    return {"meta_post_id": post_id, "raw_id": raw_id, "media_url": hosted_url}
 
 
 

@@ -600,6 +600,7 @@ def publish_media_post_now(
 
     now = datetime.now(timezone.utc)
     meta_post_id: Optional[str] = None
+    hosted_media_url: Optional[str] = None
     error_message: Optional[str] = None
     post_status = "published"
     published_at: Optional[datetime] = now
@@ -616,10 +617,14 @@ def publish_media_post_now(
             title=(payload.title or "").strip() or None,
         )
         meta_post_id = result.get("meta_post_id")
+        hosted_media_url = (result.get("media_url") or "").strip()[:500] or None
     except MetaGraphError as exc:
         post_status = "failed"
         published_at = None
         error_message = str(exc)
+
+    if not hosted_media_url and meta_post_id:
+        hosted_media_url = f"https://www.facebook.com/{meta_post_id}"[:500]
 
     post = ScheduledPost(
         workspace_id=ctx.workspace_id,
@@ -627,7 +632,7 @@ def publish_media_post_now(
         created_by_user_id=ctx.user_id,
         title=(payload.title or "").strip() or None,
         content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
-        media_url=None,
+        media_url=hosted_media_url,
         scheduled_for=now,
         status=post_status,
         error_message=error_message,
