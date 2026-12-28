@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'motion/react'
@@ -56,6 +56,8 @@ export default function MessengerInboxPage() {
   const [messageInput, setMessageInput] = useState('')
   const [actionError, setActionError] = useState('')
   const [syncNotice, setSyncNotice] = useState('')
+  const messagesContainerRef = useRef(null)
+  const lastScrolledKeyRef = useRef('')
 
   const pagesQuery = useQuery({
     queryKey: ['customer', user?.id, 'pages'],
@@ -168,6 +170,16 @@ export default function MessengerInboxPage() {
   const activeConversation = detailQuery.data?.conversation || null
   const messages = detailQuery.data?.messages || []
   const withinWindow = Boolean(activeConversation?.within_messaging_window)
+  const lastMessageId = messages.length > 0 ? messages[messages.length - 1]?.id : null
+
+  useEffect(() => {
+    const el = messagesContainerRef.current
+    if (!el || !activeConversation?.id || messages.length === 0) return
+    const key = `${activeConversation.id}:${messages.length}:${lastMessageId || ''}`
+    if (lastScrolledKeyRef.current === key) return
+    lastScrolledKeyRef.current = key
+    el.scrollTop = el.scrollHeight
+  }, [activeConversation?.id, messages.length, lastMessageId])
 
   function handleSendMessage(e) {
     e.preventDefault()
@@ -312,14 +324,14 @@ export default function MessengerInboxPage() {
           description="Incoming Facebook Messenger conversations will appear here automatically once Meta delivers messages webhook events."
         />
       ) : (
-        <div className="mj-surface grid min-h-[540px] grid-cols-1 overflow-hidden rounded-xl lg:grid-cols-12">
+        <div className="mj-surface grid min-h-[560px] grid-cols-1 overflow-hidden rounded-xl lg:h-[620px] lg:grid-cols-12">
           {/* Conversation list */}
           <aside
-            className="border-b lg:col-span-4 lg:border-b-0 lg:border-r"
+            className="flex min-h-0 flex-col border-b lg:col-span-4 lg:border-b-0 lg:border-r"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div
-              className="border-b px-4 py-3"
+              className="shrink-0 border-b px-4 py-3"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               <p
@@ -330,7 +342,7 @@ export default function MessengerInboxPage() {
               </p>
             </div>
             <ul
-              className="max-h-[520px] divide-y overflow-y-auto"
+              className="max-h-[320px] flex-1 divide-y overflow-y-auto lg:max-h-none"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               {conversations.map((conv) => {
@@ -398,7 +410,7 @@ export default function MessengerInboxPage() {
           </aside>
 
           {/* Selected conversation thread */}
-          <section className="flex flex-col lg:col-span-8">
+          <section className="flex min-h-0 flex-col lg:col-span-8">
             {activeConversation ? (
               <>
                 <div
@@ -460,7 +472,8 @@ export default function MessengerInboxPage() {
                 </div>
 
                 <div
-                  className="max-h-[420px] flex-1 space-y-3 overflow-y-auto p-4"
+                  ref={messagesContainerRef}
+                  className="max-h-[460px] min-h-0 flex-1 space-y-3 overflow-y-auto p-4 lg:max-h-none"
                   style={{ backgroundColor: 'var(--bg-app)' }}
                 >
                   {detailQuery.isLoading && messages.length === 0 ? (
@@ -545,7 +558,11 @@ export default function MessengerInboxPage() {
                                       }
                               }
                             >
-                              <p className="whitespace-pre-wrap break-words">{msg.body}</p>
+                              {hasBody ? (
+                                <p className="whitespace-pre-wrap break-words">{msg.body}</p>
+                              ) : !msg.postback_payload && !(msg.attachments?.length > 0) ? (
+                                <p className="text-xs italic opacity-70">(No message text)</p>
+                              ) : null}
                               {msg.postback_payload && (
                                 <p className="text-[11px] opacity-75">
                                   Payload: {msg.postback_payload}
