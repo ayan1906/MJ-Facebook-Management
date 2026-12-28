@@ -656,3 +656,79 @@ def test_graph_api_messenger_sync_dedup_and_latest_only_reply(messenger_env, mon
     assert convs["total"] == 1
     assert convs["items"][0]["customer_name"] == "Sync User"
 
+
+def test_polled_messenger_sync_replies_when_only_feed_webhook_subscribed(messenger_env, monkeypatch):
+    """When a Page has valid Messenger perms & toggle ON but webhook_subscribed_fields=['feed'] only,
+    Graph API polling sync MUST still auto-reply instead of silently dropping the message."""
+    SessionLocal, make_token, _settings = messenger_env
+    now = datetime.now(timezone.utc)
+    sent = []
+
+    def fake_fetch(_fb_page_id, _tok, conv_limit=15, message_limit=10):
+        return [
+            {
+                "thread_id": "t_feed_only",
+                "psid": "PSID_FEED_ONLY",
+                "customer_name": "Polled User",
+                "messages": [
+                    {
+                        "meta_message_id": "m_polled_no_wh",
+                        "is_from_page": False,
+                        "sender_id": "PSID_FEED_ONLY",
+                        "text": "hello",
+                        "attachments": [],
+                        "event_timestamp": now - timedelta(seconds=30),
+                    }
+                ],
+            }
+        ]
+
+    monkeypatch.setattr(
+        "app.services.messenger_automation_service.fetch_page_recent_messenger_conversations",
+        fake_fetch,
+    )
+    monkeypatch.setattr(
+        "app.services.messenger_automation_service.send_messenger_message",
+        lambda pid, _tok, psid, text: (sent.append((pid, psid, text)) or {"message_id": "out_polled_1"}),
+    )
+
+    client = TestClient(app)
+    tok = make_token(str(uuid.uuid4()), "polled-feed-only@example.com")
+    headers = {"Authorization": f"Bearer {tok}"}
+    ws_id = uuid.UUID(client.get("/api/v1/auth/me", headers=headers).json()["workspace"]["id"])
+
+    with SessionLocal() as db:
+        page = _seed_messenger_page(db, ws_id, "PAGE_FEED_ONLY")
+        page.webhook_subscribed = True
+        page.webhook_subscribed_fields = json.dumps(["feed"])
+        rs = db.scalar(select(ReplySetting).where(ReplySetting.workspace_id == ws_id))
+        if rs is None:
+            db.add(ReplySetting(workspace_id=ws_id, messenger_auto_reply=True))
+        else:
+            rs.messenger_auto_reply = True
+        db.add(
+            MessengerReplyRule(
+                workspace_id=ws_id,
+                facebook_page_id=page.id,
+                name="Hello Rule",
+                keyword="hello",
+                reply_text="Hi! Polling reply worked.",
+                match_type="contains",
+                priority=100,
+                is_enabled=True,
+            )
+        )
+        db.commit()
+
+    resp = client.post("/api/v1/messenger/sync", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["new_messages"] == 1
+    assert body["replied"] == 1
+    assert sent == [("PAGE_FEED_ONLY", "PSID_FEED_ONLY", "Hi! Polling reply worked.")]
+
+    # Strict UI readiness check still accurately reports missing 'messages' webhook blocker
+    pages_list = client.get("/api/v1/pages", headers=headers).json()["items"]
+    assert pages_list[0]["messenger_automation_ready"] is False
+    assert any("messages" in b for b in pages_list[0]["messenger_automation_blockers"])
+

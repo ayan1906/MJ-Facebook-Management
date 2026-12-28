@@ -201,10 +201,14 @@ def test_meta_oauth_page_discovery_connection_isolation_and_disconnect(monkeypat
     )
     monkeypatch.setattr("app.api.v1.pages.debug_access_token", fake_debug_token)
     monkeypatch.setattr(
-        "app.api.v1.pages.sync_page_webhook_subscription",
-        lambda _db, page: (
+        "app.api.v1.pages.sync_page_all_webhook_subscriptions",
+        lambda _db, page, include_messenger=True: (
             setattr(page, "webhook_subscribed", True)
-            or setattr(page, "webhook_subscribed_fields", '["feed"]')
+            or setattr(
+                page,
+                "webhook_subscribed_fields",
+                '["feed", "messages"]' if include_messenger else '["feed"]',
+            )
             or (page, None)
         ),
     )

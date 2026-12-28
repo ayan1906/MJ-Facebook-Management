@@ -38,7 +38,6 @@ from app.schemas.pages import (
 )
 from app.services.comment_automation_service import (
     check_page_automation_readiness,
-    sync_page_webhook_subscription,
 )
 from app.services.messenger_automation_service import (
     check_page_messenger_readiness,
@@ -441,7 +440,11 @@ def connect_selected_pages(
             if debug_info is not None:
                 apply_token_debug_metadata(existing, debug_info, now)
             db.flush()
-            sync_page_webhook_subscription(db, existing)
+            sync_page_all_webhook_subscriptions(
+                db,
+                existing,
+                include_messenger=("pages_messaging" in effective_scopes),
+            )
             ready, _ = check_page_automation_readiness(existing)
             existing.automation_enabled = ready
             connected_results.append(_serialize_page(existing))
@@ -480,7 +483,11 @@ def connect_selected_pages(
                 apply_token_debug_metadata(new_page, debug_info, now)
             db.add(new_page)
             db.flush()
-            sync_page_webhook_subscription(db, new_page)
+            sync_page_all_webhook_subscriptions(
+                db,
+                new_page,
+                include_messenger=("pages_messaging" in effective_scopes),
+            )
             ready, _ = check_page_automation_readiness(new_page)
             new_page.automation_enabled = ready
             connected_results.append(_serialize_page(new_page))

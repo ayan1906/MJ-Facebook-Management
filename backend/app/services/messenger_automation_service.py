@@ -103,7 +103,11 @@ def _sanitize_attachments(raw_attachments: Any) -> list[dict[str, Any]]:
     return safe
 
 
-def check_page_messenger_readiness(page: FacebookPage) -> tuple[bool, list[str]]:
+def check_page_messenger_readiness(
+    page: FacebookPage,
+    *,
+    require_webhook: bool = True,
+) -> tuple[bool, list[str]]:
     """Return (is_ready, blocker_messages) for enabling Messenger auto-reply on a Page."""
     blockers: list[str] = []
     if not page.is_connected or page.connection_status != "connected":
@@ -111,11 +115,12 @@ def check_page_messenger_readiness(page: FacebookPage) -> tuple[bool, list[str]]
     if not page.encrypted_page_access_token or page.token_is_valid is False:
         blockers.append("Valid Page access token is required.")
 
-    subscribed_fields = (
-        json.loads(page.webhook_subscribed_fields) if page.webhook_subscribed_fields else []
-    )
-    if not page.webhook_subscribed or "messages" not in subscribed_fields:
-        blockers.append("Page webhook subscription for 'messages' events is not active.")
+    if require_webhook:
+        subscribed_fields = (
+            json.loads(page.webhook_subscribed_fields) if page.webhook_subscribed_fields else []
+        )
+        if not page.webhook_subscribed or "messages" not in subscribed_fields:
+            blockers.append("Page webhook subscription for 'messages' events is not active.")
 
     granted = set(json.loads(page.granted_permissions) if page.granted_permissions else [])
     missing = [p for p in MESSENGER_REQUIRED_PERMISSIONS if p not in granted]
@@ -840,6 +845,7 @@ def process_messenger_event(
     event_data: dict[str, Any],
     *,
     enrich_profile: bool = True,
+    require_webhook: bool = True,
 ) -> MessengerMessage | MessengerConversation | None:
     """Process a parsed Meta Messenger event idempotently with workspace isolation."""
     now = datetime.now(timezone.utc)
@@ -982,7 +988,7 @@ def process_messenger_event(
     if not page.messenger_automation_enabled or not conv.ai_auto_reply_enabled:
         return incoming
 
-    is_ready, _blockers = check_page_messenger_readiness(page)
+    is_ready, _blockers = check_page_messenger_readiness(page, require_webhook=require_webhook)
     if not is_ready:
         return incoming
 
@@ -1342,7 +1348,13 @@ def sync_messenger_for_page(
                 "attachments": latest_msg.get("attachments") or [],
                 "event_timestamp": latest_msg.get("event_timestamp") or now,
             }
-            saved_in = process_messenger_event(db, ev_data, enrich_profile=False)
+            # Polled messages arrived via Graph API directly, so webhook subscription is not required to reply.
+            saved_in = process_messenger_event(
+                db,
+                ev_data,
+                enrich_profile=False,
+                require_webhook=False,
+            )
             if saved_in is not None:
                 existing_mids.add(latest_mid)
                 summary["new_messages"] += 1
