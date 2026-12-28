@@ -6,6 +6,7 @@ import {
   Check,
   FileEdit,
   Film,
+  Hash,
   Image,
   Link2,
   Send,
@@ -36,6 +37,42 @@ function formatApiError(err, fallback) {
     return detail.detail
   }
   return fallback
+}
+
+function parseHashtags(raw) {
+  const parts = String(raw || '').split(/[\s,]+/)
+  const seen = new Set()
+  const tags = []
+  for (const part of parts) {
+    const cleaned = part.replace(/^#+/, '').replace(/[^\p{L}\p{M}\p{N}_]/gu, '').trim()
+    if (!cleaned) continue
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    tags.push(`#${cleaned}`)
+  }
+  return tags
+}
+
+function mergeHashtags(existing, incoming) {
+  const seen = new Set(existing.map((t) => t.toLowerCase()))
+  const next = [...existing]
+  for (const tag of incoming) {
+    const key = tag.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    next.push(tag)
+  }
+  return next
+}
+
+function buildFinalCaption(caption, tags) {
+  const base = String(caption || '').trim()
+  if (!tags || tags.length === 0) return base
+  const lowerBase = base.toLowerCase()
+  const extra = tags.filter((tag) => !lowerBase.includes(tag.toLowerCase()))
+  if (extra.length === 0) return base
+  return base ? `${base}\n\n${extra.join(' ')}` : extra.join(' ')
 }
 
 function formatFileSize(bytes) {
@@ -94,6 +131,8 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
   const [pageId, setPageId] = useState('')
   const [title, setTitle] = useState('')
   const [caption, setCaption] = useState('')
+  const [hashtags, setHashtags] = useState([])
+  const [hashtagInput, setHashtagInput] = useState('')
   const [linkUrl, setLinkUrl] = useState('')
   const [imageUrl, setImageUrl] = useState('')
   const [mediaFile, setMediaFile] = useState(null)
@@ -152,10 +191,40 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
   function resetComposer() {
     setTitle('')
     setCaption('')
+    setHashtags([])
+    setHashtagInput('')
     setLinkUrl('')
     setImageUrl('')
     clearSelectedFile()
   }
+
+  function commitHashtagInput(rawValue) {
+    const parsed = parseHashtags(rawValue)
+    if (parsed.length > 0) {
+      setHashtags((prev) => mergeHashtags(prev, parsed))
+    }
+    setHashtagInput('')
+  }
+
+  function removeHashtag(tagToRemove) {
+    setHashtags((prev) => prev.filter((t) => t !== tagToRemove))
+  }
+
+  function handleHashtagKeyDown(e) {
+    if (e.key === 'Enter' || e.key === ',' || e.key === ' ') {
+      if (!hashtagInput.trim()) {
+        if (e.key === ',') e.preventDefault()
+        return
+      }
+      e.preventDefault()
+      commitHashtagInput(hashtagInput)
+    } else if (e.key === 'Backspace' && !hashtagInput && hashtags.length > 0) {
+      setHashtags((prev) => prev.slice(0, -1))
+    }
+  }
+
+  const effectiveHashtags = mergeHashtags(hashtags, parseHashtags(hashtagInput))
+  const finalCaption = buildFinalCaption(caption, effectiveHashtags)
 
   function handleFileChange(e) {
     const file = e.target.files?.[0]
@@ -284,8 +353,13 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
       setNotice('')
       return
     }
-    if (!caption.trim() && !mediaFile && !imageUrl.trim() && !linkUrl.trim()) {
-      setError('Add a caption, upload an image/video, or enter an image/link URL before submitting.')
+    if (!finalCaption && !mediaFile && !imageUrl.trim() && !linkUrl.trim()) {
+      setError('Add a caption, hashtags, upload an image/video, or enter an image/link URL before submitting.')
+      setNotice('')
+      return
+    }
+    if (finalCaption.length > 5000) {
+      setError('Caption and hashtags together must be 5000 characters or fewer.')
       setNotice('')
       return
     }
@@ -296,7 +370,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
       publishMutation.mutate({
         facebook_page_id: selectedPage.id,
         title: title.trim() || null,
-        content: caption.trim(),
+        content: finalCaption,
         file: mediaFile,
         media_url: imageUrl.trim() || null,
         link_url: linkUrl.trim() || null,
@@ -318,7 +392,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
       saveMutation.mutate({
         facebook_page_id: selectedPage.id,
         title: title.trim() || null,
-        content: caption.trim(),
+        content: finalCaption,
         file: mediaFile,
         scheduled_for: isoTarget,
         status: 'scheduled',
@@ -329,7 +403,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
     saveMutation.mutate({
       facebook_page_id: selectedPage.id,
       title: title.trim() || null,
-      content: caption.trim() || linkUrl.trim() || '(Photo post)',
+      content: finalCaption || linkUrl.trim() || '(Photo post)',
       media_url: imageUrl.trim() || linkUrl.trim() || null,
       scheduled_for: isoTarget,
       status: kind === 'draft' ? 'draft' : 'scheduled',
@@ -462,9 +536,83 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
                 placeholder="Write your Facebook Page post caption..."
                 className="mj-input w-full rounded-lg px-3 py-2 text-xs leading-relaxed"
               />
-              <p className="mt-1 text-right text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                {caption.length} / 5000
+              <p className="mt-1 text-right text-[11px] tabular-nums" style={{ color: finalCaption.length > 5000 ? 'var(--text-primary)' : 'var(--text-muted)' }}>
+                {finalCaption.length} / 5000
               </p>
+            </div>
+
+            {/* Hashtags */}
+            <div className="space-y-2">
+              <label
+                htmlFor="composer-post-hashtags"
+                className="flex items-center gap-1.5 text-xs font-medium"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <Hash className="h-3.5 w-3.5" aria-hidden="true" />
+                Hashtags (optional)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="composer-post-hashtags"
+                  type="text"
+                  disabled={busy || isViewer}
+                  value={hashtagInput}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    if (/[\s,]/.test(val)) {
+                      const endsWithSep = /[\s,]$/.test(val)
+                      const parts = val.split(/[\s,]+/)
+                      const tail = endsWithSep ? '' : parts.pop() || ''
+                      const parsed = parseHashtags(parts.join(' '))
+                      if (parsed.length > 0) {
+                        setHashtags((prev) => mergeHashtags(prev, parsed))
+                      }
+                      setHashtagInput(tail)
+                    } else {
+                      setHashtagInput(val)
+                    }
+                  }}
+                  onKeyDown={handleHashtagKeyDown}
+                  onBlur={() => {
+                    if (hashtagInput.trim()) commitHashtagInput(hashtagInput)
+                  }}
+                  placeholder="Type hashtag and press Enter or Space (e.g. offer dhaka)"
+                  className="mj-input flex-1 rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  disabled={busy || isViewer || !hashtagInput.trim()}
+                  onClick={() => commitHashtagInput(hashtagInput)}
+                  className="mj-btn-secondary shrink-0 rounded-lg px-3 py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  Add
+                </button>
+              </div>
+              {hashtags.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {hashtags.map((tag) => (
+                    <span
+                      key={tag}
+                      className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <span>{tag}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeHashtag(tag)}
+                        aria-label={`Remove ${tag}`}
+                        className="cursor-pointer opacity-70 hover:opacity-100"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Direct Image / Video File Upload */}
@@ -664,6 +812,11 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
               <p className="whitespace-pre-wrap text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>
                 {caption.trim() || 'Your post caption will appear here.'}
               </p>
+              {effectiveHashtags.length > 0 && (
+                <p className="text-xs font-medium leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  {effectiveHashtags.join(' ')}
+                </p>
+              )}
               {mediaPreviewUrl && mediaKind === 'image' && (
                 <img
                   src={mediaPreviewUrl}
