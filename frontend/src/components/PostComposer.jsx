@@ -127,6 +127,21 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
   const { user } = useAuth()
   const queryClient = useQueryClient()
   const fileInputRef = useRef(null)
+  const idempotencyKeyRef = useRef('')
+
+  function getOrCreateIdempotencyKey() {
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `post-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    }
+    return idempotencyKeyRef.current
+  }
+
+  function clearIdempotencyKey() {
+    idempotencyKeyRef.current = ''
+  }
 
   const [pageId, setPageId] = useState('')
   const [title, setTitle] = useState('')
@@ -196,6 +211,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
     setLinkUrl('')
     setImageUrl('')
     clearSelectedFile()
+    clearIdempotencyKey()
   }
 
   function commitHashtagInput(rawValue) {
@@ -256,6 +272,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
     setMediaFile(file)
     setMediaKind(isVideo ? 'video' : 'image')
     setMediaPreviewUrl(URL.createObjectURL(file))
+    clearIdempotencyKey()
   }
 
   const publishMutation = useMutation({
@@ -269,6 +286,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
           filename: payload.file.name,
           content_type: payload.file.type,
           media_base64,
+          idempotency_key: payload.idempotency_key,
         })
       }
       return scheduledPostsApi.publishNow({
@@ -277,6 +295,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         content: payload.content,
         media_url: payload.media_url,
         link_url: payload.link_url,
+        idempotency_key: payload.idempotency_key,
       })
     },
     onSuccess: (res) => {
@@ -313,6 +332,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
           media_base64,
           scheduled_for: payload.scheduled_for,
           status: 'scheduled',
+          idempotency_key: payload.idempotency_key,
         })
       }
       return scheduledPostsApi.create(payload)
@@ -374,6 +394,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         file: mediaFile,
         media_url: imageUrl.trim() || null,
         link_url: linkUrl.trim() || null,
+        idempotency_key: getOrCreateIdempotencyKey(),
       })
       return
     }
@@ -396,6 +417,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         file: mediaFile,
         scheduled_for: isoTarget,
         status: 'scheduled',
+        idempotency_key: getOrCreateIdempotencyKey(),
       })
       return
     }
@@ -517,7 +539,10 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
                 type="text"
                 maxLength={160}
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => {
+                  setTitle(e.target.value)
+                  clearIdempotencyKey()
+                }}
                 placeholder="e.g. Weekend Flash Offer"
                 className="mj-input w-full rounded-lg px-3 py-2 text-xs"
               />
@@ -532,7 +557,10 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
                 rows={5}
                 maxLength={5000}
                 value={caption}
-                onChange={(e) => setCaption(e.target.value)}
+                onChange={(e) => {
+                  setCaption(e.target.value)
+                  clearIdempotencyKey()
+                }}
                 placeholder="Write your Facebook Page post caption..."
                 className="mj-input w-full rounded-lg px-3 py-2 text-xs leading-relaxed"
               />
@@ -699,7 +727,10 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
                   type="url"
                   disabled={Boolean(mediaFile)}
                   value={imageUrl}
-                  onChange={(e) => setImageUrl(e.target.value)}
+                  onChange={(e) => {
+                    setImageUrl(e.target.value)
+                    clearIdempotencyKey()
+                  }}
                   placeholder="https://example.com/photo.jpg"
                   className="mj-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-50"
                 />
@@ -714,7 +745,10 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
                   type="url"
                   disabled={Boolean(mediaFile)}
                   value={linkUrl}
-                  onChange={(e) => setLinkUrl(e.target.value)}
+                  onChange={(e) => {
+                    setLinkUrl(e.target.value)
+                    clearIdempotencyKey()
+                  }}
                   placeholder="https://yourstore.com/product"
                   className="mj-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-50"
                 />

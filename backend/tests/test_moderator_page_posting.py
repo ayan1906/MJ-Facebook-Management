@@ -253,7 +253,7 @@ def test_invited_moderator_joins_owner_workspace_and_publishes_real_fb_post(mod_
             "link": link,
             "image_url": image_url,
         })
-        return {"meta_post_id": "fb_page_999_12345", "raw_id": "12345"}
+        return {"meta_post_id": f"fb_page_999_{12344 + len(calls)}", "raw_id": str(12344 + len(calls))}
 
     monkeypatch.setattr("app.api.v1.scheduled_posts.publish_facebook_page_post", fake_publish)
 

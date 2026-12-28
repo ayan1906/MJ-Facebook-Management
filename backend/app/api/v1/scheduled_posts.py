@@ -1,14 +1,16 @@
 import base64
 from datetime import datetime, timezone
 import json
+import logging
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 import uuid
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.encryption import decrypt_token
@@ -40,6 +42,7 @@ from app.services.usage_service import (
     increment_usage,
 )
 
+logger = logging.getLogger("mj.scheduled_posts")
 router = APIRouter(prefix="/scheduled-posts", tags=["scheduled-posts"])
 
 CREATE_ALLOWED_STATUSES = ("draft", "scheduled")
@@ -176,6 +179,7 @@ class PublishMediaNowRequest(BaseModel):
     media_base64: str = Field(min_length=1)
     scheduled_for: Optional[datetime] = None
     status: Optional[str] = Field(default="published", max_length=24)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 def _decode_and_validate_media_upload(
@@ -244,6 +248,67 @@ class PublishNowRequest(BaseModel):
     content: str = Field(default="", max_length=5000)
     media_url: Optional[str] = Field(default=None, max_length=500)
     link_url: Optional[str] = Field(default=None, max_length=500)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+
+
+class ResolveReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resolution: str = Field(max_length=32)  # 'mark_published' | 'allow_retry' | 'cancel'
+    confirm_checked_facebook: bool = False
+    meta_post_id: Optional[str] = Field(default=None, max_length=128)
+    note: Optional[str] = Field(default=None, max_length=300)
+
+
+def _normalize_idempotency_key(
+    body_key: Optional[str],
+    header_key: Optional[str],
+) -> Optional[str]:
+    raw = (body_key or header_key or "").strip()
+    if not raw:
+        return None
+    if len(raw) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="idempotency_key must be 128 characters or fewer.",
+        )
+    return raw
+
+
+def _existing_idempotent_response(
+    db: Session,
+    workspace_id: uuid.UUID,
+    idempotency_key: str,
+) -> Optional[dict[str, Any]]:
+    existing = db.scalar(
+        select(ScheduledPost)
+        .options(joinedload(ScheduledPost.facebook_page))
+        .where(
+            ScheduledPost.workspace_id == workspace_id,
+            ScheduledPost.idempotency_key == idempotency_key,
+        )
+    )
+    if existing is None:
+        return None
+    if existing.status in ("published", "scheduled") and existing.meta_post_id:
+        out = _serialize_scheduled_post(existing)
+        out["meta_post_id"] = existing.meta_post_id
+        out["idempotent_replay"] = True
+        return out
+    if existing.status == "publishing":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A publish request with this idempotency key is already in progress.",
+        )
+    if existing.status == "needs_review":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Previous publish attempt had an uncertain result. Verify on Facebook before retrying.",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="A previous request with this idempotency key did not succeed. Submit a new post attempt with a fresh key.",
+    )
 
 
 def _validate_page_for_publish(page: FacebookPage) -> str:
@@ -528,6 +593,7 @@ def create_scheduled_post(
 @router.post("/publish-now", status_code=status.HTTP_201_CREATED)
 def publish_post_now(
     payload: PublishNowRequest,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -535,7 +601,15 @@ def publish_post_now(
 
     OWNER, ADMIN, and MODERATOR can publish through the workspace's encrypted
     Page access token (never exposed to the caller). VIEWER is denied (403).
+    Supports optional `idempotency_key` (body or `Idempotency-Key` header) to
+    prevent duplicate publishing on double-clicks or repeated HTTP requests.
     """
+    idem_key = _normalize_idempotency_key(payload.idempotency_key, idempotency_key_header)
+    if idem_key:
+        replay = _existing_idempotent_response(db, ctx.workspace_id, idem_key)
+        if replay is not None:
+            return replay
+
     cleaned_content = (payload.content or "").strip()
     cleaned_media = _validate_media_url(payload.media_url)
     cleaned_link = _validate_media_url(payload.link_url)
@@ -568,6 +642,33 @@ def publish_post_now(
         ) from exc
 
     now = datetime.now(timezone.utc)
+    post: Optional[ScheduledPost] = None
+    if idem_key:
+        post = ScheduledPost(
+            workspace_id=ctx.workspace_id,
+            facebook_page_id=page.id,
+            created_by_user_id=ctx.user_id,
+            title=(payload.title or "").strip() or None,
+            content=cleaned_content or cleaned_link or "(Photo post)",
+            media_url=cleaned_media or cleaned_link,
+            scheduled_for=now,
+            status="publishing",
+            locked_at=now,
+            locked_by=f"api-now-{uuid.uuid4().hex[:8]}",
+            attempt_count=1,
+            idempotency_key=idem_key,
+        )
+        db.add(post)
+        try:
+            db.commit()
+            db.refresh(post)
+        except IntegrityError:
+            db.rollback()
+            replay = _existing_idempotent_response(db, ctx.workspace_id, idem_key)
+            if replay is not None:
+                return replay
+            raise
+
     meta_post_id: Optional[str] = None
     error_message: Optional[str] = None
     post_status = "published"
@@ -583,32 +684,62 @@ def publish_post_now(
         )
         meta_post_id = result.get("meta_post_id")
     except MetaGraphError as exc:
-        post_status = "failed"
+        post_status = "needs_review" if exc.category == "ambiguous_timeout" else "failed"
         published_at = None
         error_message = str(exc)
+    except Exception:
+        post_status = "needs_review"
+        published_at = None
+        error_message = "Unexpected error during publishing. Verify on Facebook before retrying."
 
-    post = ScheduledPost(
-        workspace_id=ctx.workspace_id,
-        facebook_page_id=page.id,
-        created_by_user_id=ctx.user_id,
-        title=(payload.title or "").strip() or None,
-        content=cleaned_content or cleaned_link or "(Photo post)",
-        media_url=cleaned_media or cleaned_link,
-        scheduled_for=now,
-        status=post_status,
-        error_message=error_message,
-        published_at=published_at,
-        meta_post_id=meta_post_id,
-    )
-    db.add(post)
-    db.flush()
+    if post is None:
+        post = ScheduledPost(
+            workspace_id=ctx.workspace_id,
+            facebook_page_id=page.id,
+            created_by_user_id=ctx.user_id,
+            title=(payload.title or "").strip() or None,
+            content=cleaned_content or cleaned_link or "(Photo post)",
+            media_url=cleaned_media or cleaned_link,
+            scheduled_for=now,
+            status=post_status,
+            error_message=error_message,
+            published_at=published_at,
+            meta_post_id=meta_post_id,
+            attempt_count=1,
+        )
+        db.add(post)
+        db.flush()
+    else:
+        post.status = post_status
+        post.error_message = error_message
+        post.published_at = published_at
+        post.meta_post_id = meta_post_id
+        post.next_retry_at = None
+        post.locked_at = None
+        post.locked_by = None
+
     if post_status == "published":
         increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.critical(
+            "publish_now_db_finalize_failed post=%s ws=%s meta_post_id=%s status=%s",
+            getattr(post, "id", None),
+            ctx.workspace_id,
+            meta_post_id,
+            post_status,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Post was sent to Facebook, but saving the status failed. Check Facebook before retrying.",
+        ) from exc
+
     db.refresh(post)
     post.facebook_page = page
 
-    if post_status == "failed":
+    if post_status in ("failed", "needs_review"):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=error_message or "Failed to publish post to Facebook.",
@@ -622,10 +753,17 @@ def publish_post_now(
 @router.post("/publish-media-now", status_code=status.HTTP_201_CREATED)
 def publish_media_post_now(
     payload: PublishMediaNowRequest,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Publish immediately OR natively schedule an uploaded image/video on Facebook."""
+    idem_key = _normalize_idempotency_key(payload.idempotency_key, idempotency_key_header)
+    if idem_key:
+        replay = _existing_idempotent_response(db, ctx.workspace_id, idem_key)
+        if replay is not None:
+            return replay
+
     cleaned_content = (payload.content or "").strip()
     media_bytes, safe_name, mime, media_kind = _decode_and_validate_media_upload(
         payload.filename,
@@ -685,6 +823,33 @@ def publish_media_post_now(
             detail=exc.to_payload(),
         ) from exc
 
+    post: Optional[ScheduledPost] = None
+    if idem_key:
+        post = ScheduledPost(
+            workspace_id=ctx.workspace_id,
+            facebook_page_id=page.id,
+            created_by_user_id=ctx.user_id,
+            title=(payload.title or "").strip() or None,
+            content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
+            media_url=None,
+            scheduled_for=scheduled_for_utc,
+            status="publishing",
+            locked_at=now,
+            locked_by=f"api-media-{uuid.uuid4().hex[:8]}",
+            attempt_count=1,
+            idempotency_key=idem_key,
+        )
+        db.add(post)
+        try:
+            db.commit()
+            db.refresh(post)
+        except IntegrityError:
+            db.rollback()
+            replay = _existing_idempotent_response(db, ctx.workspace_id, idem_key)
+            if replay is not None:
+                return replay
+            raise
+
     meta_post_id: Optional[str] = None
     hosted_media_url: Optional[str] = None
     error_message: Optional[str] = None
@@ -706,35 +871,66 @@ def publish_media_post_now(
         meta_post_id = result.get("meta_post_id")
         hosted_media_url = (result.get("media_url") or "").strip()[:500] or None
     except MetaGraphError as exc:
-        post_status = "failed"
+        post_status = "needs_review" if exc.category == "ambiguous_timeout" else "failed"
         published_at = None
         error_message = str(exc)
+    except Exception:
+        post_status = "needs_review"
+        published_at = None
+        error_message = "Unexpected error during media upload. Verify on Facebook before retrying."
 
     if not hosted_media_url and meta_post_id:
         hosted_media_url = f"https://www.facebook.com/{meta_post_id}"[:500]
 
-    post = ScheduledPost(
-        workspace_id=ctx.workspace_id,
-        facebook_page_id=page.id,
-        created_by_user_id=ctx.user_id,
-        title=(payload.title or "").strip() or None,
-        content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
-        media_url=hosted_media_url,
-        scheduled_for=scheduled_for_utc,
-        status=post_status,
-        error_message=error_message,
-        published_at=published_at,
-        meta_post_id=meta_post_id,
-    )
-    db.add(post)
-    db.flush()
+    if post is None:
+        post = ScheduledPost(
+            workspace_id=ctx.workspace_id,
+            facebook_page_id=page.id,
+            created_by_user_id=ctx.user_id,
+            title=(payload.title or "").strip() or None,
+            content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
+            media_url=hosted_media_url,
+            scheduled_for=scheduled_for_utc,
+            status=post_status,
+            error_message=error_message,
+            published_at=published_at,
+            meta_post_id=meta_post_id,
+            attempt_count=1,
+        )
+        db.add(post)
+        db.flush()
+    else:
+        post.media_url = hosted_media_url
+        post.status = post_status
+        post.error_message = error_message
+        post.published_at = published_at
+        post.meta_post_id = meta_post_id
+        post.next_retry_at = None
+        post.locked_at = None
+        post.locked_by = None
+
     if post_status in ("published", "scheduled"):
         increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.critical(
+            "publish_media_db_finalize_failed post=%s ws=%s meta_post_id=%s status=%s",
+            getattr(post, "id", None),
+            ctx.workspace_id,
+            meta_post_id,
+            post_status,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Media was sent to Facebook, but saving the status failed. Check Facebook before retrying.",
+        ) from exc
+
     db.refresh(post)
     post.facebook_page = page
 
-    if post_status == "failed":
+    if post_status in ("failed", "needs_review"):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=error_message or f"Failed to upload {media_kind} to Facebook.",
@@ -765,10 +961,20 @@ def publish_existing_post(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scheduled post not found.",
         )
-    if post.status == "published":
+    if post.status == "published" or post.meta_post_id:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="This post has already been published.",
+            detail="This post has already been published or scheduled on Facebook.",
+        )
+    if post.status == "publishing":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This post is currently being published. Please wait.",
+        )
+    if post.status == "needs_review":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Previous publish attempt had an uncertain result. Verify on Facebook before retrying.",
         )
     if post.facebook_page_id is None:
         raise HTTPException(
@@ -780,6 +986,33 @@ def publish_existing_post(
     assert page is not None
     page_token = _validate_page_for_publish(page)
 
+    now_utc = datetime.now(timezone.utc)
+    manual_lock_owner = f"api-manual-{uuid.uuid4().hex[:8]}"
+    claim_res = db.execute(
+        update(ScheduledPost)
+        .where(
+            ScheduledPost.id == post_id,
+            ScheduledPost.workspace_id == ctx.workspace_id,
+            ScheduledPost.status.in_(("draft", "scheduled", "failed")),
+            ScheduledPost.meta_post_id.is_(None),
+        )
+        .values(
+            status="publishing",
+            locked_at=now_utc,
+            locked_by=manual_lock_owner,
+            next_retry_at=None,
+            attempt_count=ScheduledPost.attempt_count + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    if int(claim_res.rowcount or 0) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This post is already being published or has already been published.",
+        )
+
+    db.refresh(post)
     image_url, link_url = _classify_media_url(post.media_url)
     try:
         result = publish_facebook_page_post(
@@ -790,27 +1023,74 @@ def publish_existing_post(
             image_url=image_url,
         )
     except MetaGraphError as exc:
-        post.status = "failed"
+        post.status = "needs_review" if exc.category == "ambiguous_timeout" else "failed"
         post.error_message = str(exc)
+        post.next_retry_at = None
+        post.locked_at = None
+        post.locked_by = None
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from exc
+    except Exception as exc:
+        post.status = "needs_review"
+        post.error_message = "Unexpected error during publishing. Verify on Facebook before retrying."
+        post.next_retry_at = None
+        post.locked_at = None
+        post.locked_by = None
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=post.error_message,
+        ) from exc
 
+    meta_post_id = result.get("meta_post_id")
+    published_at = datetime.now(timezone.utc)
     post.status = "published"
     post.error_message = None
-    post.published_at = datetime.now(timezone.utc)
-    post.meta_post_id = result.get("meta_post_id")
+    post.published_at = published_at
+    post.meta_post_id = meta_post_id
     post.next_retry_at = None
     post.locked_at = None
     post.locked_by = None
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        try:
+            refreshed = db.scalar(select(ScheduledPost).where(ScheduledPost.id == post_id))
+            if refreshed is not None:
+                refreshed.status = "published"
+                refreshed.error_message = None
+                refreshed.published_at = published_at
+                refreshed.meta_post_id = meta_post_id
+                refreshed.next_retry_at = None
+                refreshed.locked_at = None
+                refreshed.locked_by = None
+                db.commit()
+                post = refreshed
+            else:
+                raise
+        except SQLAlchemyError:
+            db.rollback()
+            logger.critical(
+                "manual_publish_db_finalize_failed post=%s ws=%s meta_post_id=%s published_at=%s",
+                post_id,
+                ctx.workspace_id,
+                meta_post_id,
+                published_at.isoformat(),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Post was sent to Facebook, but saving the status failed. Check Facebook before retrying.",
+            ) from exc
+
     db.refresh(post)
     post.facebook_page = page
 
     out = _serialize_scheduled_post(post)
-    out["meta_post_id"] = result.get("meta_post_id")
+    out["meta_post_id"] = meta_post_id
     return out
 
 
@@ -834,6 +1114,11 @@ def update_scheduled_post(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scheduled post not found.",
+        )
+    if post.status == "publishing":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This post is currently being published and cannot be edited.",
         )
 
     fields = payload.model_fields_set
@@ -864,6 +1149,19 @@ def update_scheduled_post(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid status. Use one of: {', '.join(SCHEDULED_POST_STATUSES)}.",
+            )
+        if next_status == "publishing":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Status 'publishing' is reserved for active publish locks.",
+            )
+        if post.status == "needs_review" and next_status in ("scheduled", "draft"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Posts in 'needs_review' cannot be moved directly back to 'scheduled' or 'draft'. "
+                    "Verify on Facebook first and use POST /scheduled-posts/{post_id}/resolve-review."
+                ),
             )
         post.status = next_status
 
@@ -902,6 +1200,87 @@ def update_scheduled_post(
     out = _serialize_scheduled_post(post)
     out["updated_on_facebook"] = updated_on_facebook
     return out
+
+
+@router.post("/{post_id}/resolve-review")
+def resolve_needs_review_post(
+    post_id: uuid.UUID,
+    payload: ResolveReviewRequest,
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Explicit operator resolution for an ambiguous `needs_review` post.
+
+    Never triggers an automatic Meta API call. Caller must confirm they checked
+    Facebook (`confirm_checked_facebook=True`) before resolving.
+    """
+    if not payload.confirm_checked_facebook:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Confirm that you checked Facebook before resolving a needs_review post.",
+        )
+
+    resolution = (payload.resolution or "").strip().lower()
+    if resolution not in ("mark_published", "allow_retry", "cancel"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="resolution must be one of: mark_published, allow_retry, cancel.",
+        )
+
+    post = db.scalar(
+        select(ScheduledPost)
+        .options(joinedload(ScheduledPost.facebook_page))
+        .where(
+            ScheduledPost.id == post_id,
+            ScheduledPost.workspace_id == ctx.workspace_id,
+        )
+    )
+    if post is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Scheduled post not found.",
+        )
+    if post.status != "needs_review":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only posts in 'needs_review' can be resolved through this endpoint.",
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    note = (payload.note or "").strip() or None
+    if resolution == "mark_published":
+        cleaned_meta_id = (payload.meta_post_id or "").strip() or None
+        post.status = "published"
+        post.published_at = post.published_at or now_utc
+        if cleaned_meta_id:
+            post.meta_post_id = cleaned_meta_id
+        post.error_message = note
+    elif resolution == "allow_retry":
+        if post.meta_post_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This post already has a Meta Post ID and cannot be scheduled for retry.",
+            )
+        post.status = "scheduled"
+        post.error_message = note
+    else:
+        post.status = "cancelled"
+        post.error_message = note
+
+    post.next_retry_at = None
+    post.locked_at = None
+    post.locked_by = None
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That Meta Post ID is already linked to another post record.",
+        ) from exc
+
+    db.refresh(post)
+    return _serialize_scheduled_post(post)
 
 
 @router.delete("/{post_id}")

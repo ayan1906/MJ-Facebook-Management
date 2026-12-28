@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 import uuid
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -36,9 +36,28 @@ class ScheduledPost(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "status IN ('draft', 'scheduled', 'publishing', 'published', 'failed', 'needs_review', 'cancelled')",
             name="ck_scheduled_posts_status",
         ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_scheduled_posts_attempt_count_nonneg",
+        ),
         Index("ix_scheduled_posts_ws_scheduled", "workspace_id", "scheduled_for"),
         Index("ix_scheduled_posts_ws_status", "workspace_id", "status"),
         Index("ix_scheduled_posts_due_poll", "status", "scheduled_for", "next_retry_at"),
+        Index(
+            "uq_scheduled_posts_meta_post_id",
+            "meta_post_id",
+            unique=True,
+            postgresql_where=text("meta_post_id IS NOT NULL"),
+            sqlite_where=text("meta_post_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_scheduled_posts_ws_idempotency_key",
+            "workspace_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     workspace_id: Mapped[uuid.UUID] = mapped_column(
@@ -78,7 +97,10 @@ class ScheduledPost(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     meta_post_id: Mapped[Optional[str]] = mapped_column(
         String(128),
-        index=True,
+        nullable=True,
+    )
+    idempotency_key: Mapped[Optional[str]] = mapped_column(
+        String(128),
         nullable=True,
     )
     attempt_count: Mapped[int] = mapped_column(

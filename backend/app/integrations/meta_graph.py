@@ -23,6 +23,7 @@ POST_PUBLISH_META_PERMISSIONS: dict[str, str] = {
 }
 
 _TRANSIENT_ERROR_CODES = {1, 2, 4, 17, 32, 341, 613}
+_AMBIGUOUS_PUBLISH_ERROR_CODES = {1, 2}
 _REAUTH_ERROR_CODES = {190, 102}
 _REAUTH_SUBCODES = {458, 459, 460, 463, 464, 467, 490}
 _PERMISSION_ERROR_CODES = {10, 200, 294}
@@ -51,12 +52,14 @@ class MetaGraphError(RuntimeError):
         *,
         code: int | None = None,
         subcode: int | None = None,
+        http_status: int | None = None,
         category: str = "unknown",
         is_auth_error: bool = False,
     ):
         super().__init__(message)
         self.code = code
         self.subcode = subcode
+        self.http_status = http_status
         self.category = category
         self.is_auth_error = is_auth_error
 
@@ -70,15 +73,32 @@ def _classify_meta_error(
     status_code: int,
     code: int | None,
     subcode: int | None,
+    *,
+    is_publish_write: bool = False,
 ) -> tuple[str, bool]:
-    """Classify Meta API errors accurately so transient/field/window bugs never expire tokens."""
+    """Classify Meta API errors accurately so transient/field/window bugs never expire tokens.
+
+    For POST publishing writes (`is_publish_write=True`), Meta error codes 1 and 2
+    (generic unknown/temporary internal errors) as well as codeless 500/502/503/504
+    responses are ambiguous because Meta or an upstream proxy may fail after already
+    accepting the post. They are classified as `ambiguous_timeout` so callers move them
+    to `needs_review` instead of blindly retrying. HTTP 429 and explicit Meta rate-limit
+    codes (4, 17, 32, 341, 613) remain retryable (`temporary_error`).
+    """
     if code in _REAUTH_ERROR_CODES or subcode in _REAUTH_SUBCODES:
         return "needs_reauth", True
     if code == 10 and subcode in _MESSAGING_WINDOW_SUBCODES:
         return "outside_window", False
     if code in _PERMISSION_ERROR_CODES or (isinstance(code, int) and 200 <= code <= 299):
         return "permission_missing", False
-    if code in _TRANSIENT_ERROR_CODES or status_code in {429, 500, 502, 503, 504}:
+    if is_publish_write and (
+        code in _AMBIGUOUS_PUBLISH_ERROR_CODES
+        or (status_code in {500, 502, 503, 504} and code is None)
+    ):
+        return "ambiguous_timeout", False
+    if status_code == 429:
+        return "temporary_error", False
+    if code in _TRANSIENT_ERROR_CODES or status_code in {500, 502, 503, 504}:
         return "temporary_error", False
     if code == 100:
         # Meta returns type='OAuthException' even for invalid field errors (#100)
@@ -86,7 +106,12 @@ def _classify_meta_error(
     return "unknown", False
 
 
-def _raise_for_meta_error(resp: httpx.Response, fallback: str) -> dict[str, Any]:
+def _raise_for_meta_error(
+    resp: httpx.Response,
+    fallback: str,
+    *,
+    is_publish_write: bool = False,
+) -> dict[str, Any]:
     try:
         data = resp.json()
     except ValueError:
@@ -97,11 +122,17 @@ def _raise_for_meta_error(resp: httpx.Response, fallback: str) -> dict[str, Any]
         code = err.get("code")
         subcode = err.get("error_subcode")
         msg = err.get("message") or fallback
-        category, is_auth = _classify_meta_error(resp.status_code, code, subcode)
+        category, is_auth = _classify_meta_error(
+            resp.status_code,
+            code,
+            subcode,
+            is_publish_write=is_publish_write,
+        )
         raise MetaGraphError(
             msg,
             code=code,
             subcode=subcode,
+            http_status=resp.status_code,
             category=category,
             is_auth_error=is_auth,
         )
@@ -831,7 +862,11 @@ def publish_facebook_page_post(
             category="ambiguous_timeout",
         ) from exc
 
-    data = _raise_for_meta_error(resp, "Failed to publish post to Facebook Page.")
+    data = _raise_for_meta_error(
+        resp,
+        "Failed to publish post to Facebook Page.",
+        is_publish_write=True,
+    )
     post_id = str(data.get("post_id") or data.get("id") or "").strip()
     return {"meta_post_id": post_id or None, "raw_id": str(data.get("id") or "").strip() or None}
 
@@ -967,7 +1002,11 @@ def publish_facebook_page_media_upload(
             category="ambiguous_timeout",
         ) from exc
 
-    data = _raise_for_meta_error(resp, f"Failed to publish {media_kind} to Facebook Page.")
+    data = _raise_for_meta_error(
+        resp,
+        f"Failed to publish {media_kind} to Facebook Page.",
+        is_publish_write=True,
+    )
     raw_id = str(data.get("id") or "").strip() or None
     post_id = str(data.get("post_id") or raw_id or "").strip() or None
 

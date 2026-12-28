@@ -25,6 +25,7 @@ import time
 import uuid
 
 from sqlalchemy import and_, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.scheduled_posts import _classify_media_url, _parse_granted_permissions
@@ -91,8 +92,16 @@ def recover_stale_leases(
         update(ScheduledPost)
         .where(
             ScheduledPost.status == "publishing",
-            ScheduledPost.locked_at.is_not(None),
-            ScheduledPost.locked_at <= cutoff,
+            or_(
+                and_(
+                    ScheduledPost.locked_at.is_not(None),
+                    ScheduledPost.locked_at <= cutoff,
+                ),
+                and_(
+                    ScheduledPost.locked_at.is_(None),
+                    ScheduledPost.updated_at <= cutoff,
+                ),
+            ),
         )
         .values(
             status="needs_review",
@@ -178,6 +187,7 @@ def claim_due_posts(
             .where(
                 ScheduledPost.id == post_id,
                 ScheduledPost.status == "scheduled",
+                ScheduledPost.meta_post_id.is_(None),
                 ScheduledPost.scheduled_for <= ref_now,
                 or_(
                     ScheduledPost.next_retry_at.is_(None),
@@ -219,6 +229,63 @@ def _finalize_post(
         post.published_at = published_at
     db.commit()
     return status
+
+
+def _finalize_post_after_meta_success(
+    db: Session,
+    post: ScheduledPost,
+    *,
+    meta_post_id: str | None,
+    published_at: datetime,
+) -> str:
+    """Persist published state after Meta accepted the post.
+
+    Retries the local DB commit once on transient SQLAlchemy errors so we do not
+    lose `meta_post_id`. If persistence still fails, logs a critical reconciliation
+    record and lets the stale-lease guard move the row to `needs_review` (never retry).
+    """
+    post_id = post.id
+    workspace_id = post.workspace_id
+    try:
+        return _finalize_post(
+            db,
+            post,
+            status="published",
+            error_message=None,
+            meta_post_id=meta_post_id,
+            published_at=published_at,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        try:
+            refreshed = db.scalar(select(ScheduledPost).where(ScheduledPost.id == post_id))
+            if refreshed is None:
+                logger.critical(
+                    "scheduled_post_db_finalize_failed post=%s ws=%s meta_post_id=%s published_at=%s reason=row_missing",
+                    post_id,
+                    workspace_id,
+                    meta_post_id,
+                    published_at.isoformat(),
+                )
+                raise
+            return _finalize_post(
+                db,
+                refreshed,
+                status="published",
+                error_message=None,
+                meta_post_id=meta_post_id,
+                published_at=published_at,
+            )
+        except SQLAlchemyError:
+            db.rollback()
+            logger.critical(
+                "scheduled_post_db_finalize_failed post=%s ws=%s meta_post_id=%s published_at=%s reason=commit_failed",
+                post_id,
+                workspace_id,
+                meta_post_id,
+                published_at.isoformat(),
+            )
+            raise
 
 
 def process_claimed_post(
@@ -338,6 +405,14 @@ def process_claimed_post(
         )
 
     image_url, link_url = _classify_media_url(post.media_url)
+    if not (post.content or "").strip() and not image_url and not link_url:
+        return _finalize_post(
+            db,
+            post,
+            status="failed",
+            error_message="Post content and media URL are empty.",
+        )
+
     started = time.monotonic()
 
     try:
@@ -415,11 +490,9 @@ def process_claimed_post(
         int(post.attempt_count or 1),
         elapsed_ms,
     )
-    return _finalize_post(
+    return _finalize_post_after_meta_success(
         db,
         post,
-        status="published",
-        error_message=None,
         meta_post_id=meta_post_id,
         published_at=ref_now,
     )
