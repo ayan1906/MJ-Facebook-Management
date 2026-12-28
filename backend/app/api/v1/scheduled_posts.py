@@ -1,3 +1,4 @@
+import base64
 from datetime import datetime, timezone
 import json
 from typing import Any, Optional
@@ -20,7 +21,11 @@ from app.core.permissions import (
 )
 from app.core.security import get_current_user
 from app.database.session import get_db
-from app.integrations.meta_graph import MetaGraphError, publish_facebook_page_post
+from app.integrations.meta_graph import (
+    MetaGraphError,
+    publish_facebook_page_media_upload,
+    publish_facebook_page_post,
+)
 from app.models.facebook_page import FacebookPage
 from app.models.scheduled_post import SCHEDULED_POST_STATUSES, ScheduledPost
 from app.models.user import User
@@ -137,6 +142,93 @@ class ScheduledPostUpdate(BaseModel):
     facebook_page_id: Optional[uuid.UUID] = None
     scheduled_for: Optional[datetime] = None
     status: Optional[str] = Field(default=None, max_length=24)
+
+
+ALLOWED_UPLOAD_IMAGE_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+}
+ALLOWED_UPLOAD_VIDEO_TYPES = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-msvideo": ".avi",
+    "video/mpeg": ".mpeg",
+}
+MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024
+MAX_VIDEO_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
+class PublishMediaNowRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    facebook_page_id: uuid.UUID
+    title: Optional[str] = Field(default=None, max_length=160)
+    content: str = Field(default="", max_length=5000)
+    filename: str = Field(min_length=1, max_length=180)
+    content_type: str = Field(min_length=3, max_length=80)
+    media_base64: str = Field(min_length=1)
+
+
+def _decode_and_validate_media_upload(
+    filename: str,
+    content_type: str,
+    media_base64: str,
+) -> tuple[bytes, str, str, str]:
+    """Validate MIME type, size cap, and base64 payload for direct image/video uploads."""
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    if mime in ALLOWED_UPLOAD_IMAGE_TYPES:
+        media_kind = "image"
+        max_bytes = MAX_IMAGE_UPLOAD_BYTES
+        fallback_ext = ALLOWED_UPLOAD_IMAGE_TYPES[mime]
+    elif mime in ALLOWED_UPLOAD_VIDEO_TYPES:
+        media_kind = "video"
+        max_bytes = MAX_VIDEO_UPLOAD_BYTES
+        fallback_ext = ALLOWED_UPLOAD_VIDEO_TYPES[mime]
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file type. Upload a JPG, PNG, GIF, WEBP, BMP image or MP4, MOV, WEBM, AVI, MPEG video.",
+        )
+
+    raw_b64 = (media_base64 or "").strip()
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1].strip()
+    # Reject obviously oversized payloads before decoding into memory.
+    if len(raw_b64) > ((max_bytes * 4) // 3) + 128:
+        max_mb = max_bytes // (1024 * 1024)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Uploaded {media_kind} exceeds the {max_mb} MB limit.",
+        )
+
+    try:
+        media_bytes = base64.b64decode(raw_b64, validate=True)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid uploaded media encoding.",
+        ) from exc
+
+    if not media_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded media file is empty.",
+        )
+    if len(media_bytes) > max_bytes:
+        max_mb = max_bytes // (1024 * 1024)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Uploaded {media_kind} exceeds the {max_mb} MB limit.",
+        )
+
+    safe_name = (filename or "").strip().replace("\\", "/").split("/")[-1][:120]
+    if not safe_name:
+        safe_name = f"upload{fallback_ext}"
+    return media_bytes, safe_name, mime, media_kind
 
 
 class PublishNowRequest(BaseModel):
@@ -463,6 +555,97 @@ def publish_post_now(
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=error_message or "Failed to publish post to Facebook.",
+        )
+
+    out = _serialize_scheduled_post(post)
+    out["meta_post_id"] = meta_post_id
+    return out
+
+
+@router.post("/publish-media-now", status_code=status.HTTP_201_CREATED)
+def publish_media_post_now(
+    payload: PublishMediaNowRequest,
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Publish an uploaded image or video file immediately to a connected Facebook Page."""
+    cleaned_content = (payload.content or "").strip()
+    media_bytes, safe_name, mime, media_kind = _decode_and_validate_media_upload(
+        payload.filename,
+        payload.content_type,
+        payload.media_base64,
+    )
+
+    page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
+    if page is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Facebook Page not found in your workspace.",
+        )
+    page_token = _validate_page_for_publish(page)
+
+    db.scalar(
+        select(Workspace.id)
+        .where(Workspace.id == ctx.workspace_id)
+        .with_for_update()
+    )
+    try:
+        enforce_usage_limit(db, ctx.workspace_id, "scheduled_posts", increment=1)
+    except SubscriptionLimitExceededError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail=exc.to_payload(),
+        ) from exc
+
+    now = datetime.now(timezone.utc)
+    meta_post_id: Optional[str] = None
+    error_message: Optional[str] = None
+    post_status = "published"
+    published_at: Optional[datetime] = now
+
+    try:
+        result = publish_facebook_page_media_upload(
+            page.fb_page_id,
+            page_token,
+            media_bytes=media_bytes,
+            filename=safe_name,
+            content_type=mime,
+            media_kind=media_kind,
+            message=cleaned_content,
+            title=(payload.title or "").strip() or None,
+        )
+        meta_post_id = result.get("meta_post_id")
+    except MetaGraphError as exc:
+        post_status = "failed"
+        published_at = None
+        error_message = str(exc)
+
+    post = ScheduledPost(
+        workspace_id=ctx.workspace_id,
+        facebook_page_id=page.id,
+        created_by_user_id=ctx.user_id,
+        title=(payload.title or "").strip() or None,
+        content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
+        media_url=None,
+        scheduled_for=now,
+        status=post_status,
+        error_message=error_message,
+        published_at=published_at,
+        meta_post_id=meta_post_id,
+    )
+    db.add(post)
+    db.flush()
+    if post_status == "published":
+        increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
+    db.commit()
+    db.refresh(post)
+    post.facebook_page = page
+
+    if post_status == "failed":
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=error_message or f"Failed to publish {media_kind} to Facebook.",
         )
 
     out = _serialize_scheduled_post(post)

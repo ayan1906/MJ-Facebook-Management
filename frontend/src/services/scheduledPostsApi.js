@@ -10,6 +10,9 @@ export const scheduledPostsApi = {
   publishNow: (payload) =>
     apiClient.post('/api/v1/scheduled-posts/publish-now', payload).then((r) => r.data),
 
+  publishMediaNow: (payload) =>
+    apiClient.post('/api/v1/scheduled-posts/publish-media-now', payload).then((r) => r.data),
+
   publishPost: (postId) =>
     apiClient.post(`/api/v1/scheduled-posts/${postId}/publish`).then((r) => r.data),
 

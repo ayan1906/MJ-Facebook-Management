@@ -1,6 +1,17 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Calendar, Check, FileEdit, Image, Info, Link2, Send } from 'lucide-react'
+import {
+  AlertTriangle,
+  Calendar,
+  Check,
+  FileEdit,
+  Film,
+  Image,
+  Link2,
+  Send,
+  Upload,
+  X,
+} from 'lucide-react'
 import { Link } from 'react-router-dom'
 import EmptyState from '../components/EmptyState'
 import FilterDropdown from '../components/FilterDropdown'
@@ -14,6 +25,11 @@ import { pagesApi } from '../services/pagesApi'
 import { scheduledPostsApi } from '../services/scheduledPostsApi'
 import { teamApi } from '../services/teamApi'
 
+const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp']
+const VIDEO_MIME_TYPES = ['video/mp4', 'video/quicktime', 'video/webm', 'video/x-msvideo', 'video/mpeg']
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const MAX_VIDEO_BYTES = 20 * 1024 * 1024
+
 function formatApiError(err, fallback) {
   const detail = err?.response?.data?.detail
   if (typeof detail === 'string') return detail
@@ -21,6 +37,25 @@ function formatApiError(err, fallback) {
     return detail.detail
   }
   return fallback
+}
+
+function formatFileSize(bytes) {
+  if (!bytes) return '0 KB'
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = String(reader.result || '')
+      const base64 = result.includes(',') ? result.split(',', 2)[1] : result
+      resolve(base64)
+    }
+    reader.onerror = () => reject(new Error('Could not read the selected file.'))
+    reader.readAsDataURL(file)
+  })
 }
 
 function defaultScheduleDate() {
@@ -42,17 +77,27 @@ function pageHasPostPermission(page) {
 export default function CreatePostPage() {
   const { user } = useAuth()
   const queryClient = useQueryClient()
+  const fileInputRef = useRef(null)
 
   const [pageId, setPageId] = useState('')
   const [title, setTitle] = useState('')
   const [caption, setCaption] = useState('')
   const [linkUrl, setLinkUrl] = useState('')
   const [imageUrl, setImageUrl] = useState('')
+  const [mediaFile, setMediaFile] = useState(null)
+  const [mediaKind, setMediaKind] = useState('') // 'image' | 'video' | ''
+  const [mediaPreviewUrl, setMediaPreviewUrl] = useState('')
   const [scheduleDate, setScheduleDate] = useState(() => defaultScheduleDate())
   const [scheduleTime, setScheduleTime] = useState('18:00')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [limitError, setLimitError] = useState(null)
+
+  useEffect(() => {
+    return () => {
+      if (mediaPreviewUrl) URL.revokeObjectURL(mediaPreviewUrl)
+    }
+  }, [mediaPreviewUrl])
 
   const pagesQuery = useQuery({
     queryKey: ['customer', user?.id, 'connected-pages'],
@@ -81,15 +126,75 @@ export default function CreatePostPage() {
     queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
   }
 
+  function clearSelectedFile() {
+    if (mediaPreviewUrl) URL.revokeObjectURL(mediaPreviewUrl)
+    setMediaFile(null)
+    setMediaKind('')
+    setMediaPreviewUrl('')
+    if (fileInputRef.current) fileInputRef.current.value = ''
+  }
+
   function resetComposer() {
     setTitle('')
     setCaption('')
     setLinkUrl('')
     setImageUrl('')
+    clearSelectedFile()
+  }
+
+  function handleFileChange(e) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    setError('')
+    setNotice('')
+
+    const mime = (file.type || '').toLowerCase()
+    const isImage = IMAGE_MIME_TYPES.includes(mime)
+    const isVideo = VIDEO_MIME_TYPES.includes(mime)
+
+    if (!isImage && !isVideo) {
+      setError('Unsupported file format. Choose a JPG, PNG, GIF, WEBP image or MP4, MOV, WEBM video.')
+      e.target.value = ''
+      return
+    }
+    if (isImage && file.size > MAX_IMAGE_BYTES) {
+      setError('Image must be 8 MB or smaller.')
+      e.target.value = ''
+      return
+    }
+    if (isVideo && file.size > MAX_VIDEO_BYTES) {
+      setError('Video must be 20 MB or smaller.')
+      e.target.value = ''
+      return
+    }
+
+    if (mediaPreviewUrl) URL.revokeObjectURL(mediaPreviewUrl)
+    setMediaFile(file)
+    setMediaKind(isVideo ? 'video' : 'image')
+    setMediaPreviewUrl(URL.createObjectURL(file))
   }
 
   const publishMutation = useMutation({
-    mutationFn: (payload) => scheduledPostsApi.publishNow(payload),
+    mutationFn: async (payload) => {
+      if (payload.file) {
+        const media_base64 = await fileToBase64(payload.file)
+        return scheduledPostsApi.publishMediaNow({
+          facebook_page_id: payload.facebook_page_id,
+          title: payload.title,
+          content: payload.content,
+          filename: payload.file.name,
+          content_type: payload.file.type,
+          media_base64,
+        })
+      }
+      return scheduledPostsApi.publishNow({
+        facebook_page_id: payload.facebook_page_id,
+        title: payload.title,
+        content: payload.content,
+        media_url: payload.media_url,
+        link_url: payload.link_url,
+      })
+    },
     onSuccess: (res) => {
       setError('')
       resetComposer()
@@ -146,8 +251,8 @@ export default function CreatePostPage() {
       setNotice('')
       return
     }
-    if (!caption.trim() && !imageUrl.trim() && !linkUrl.trim()) {
-      setError('Add a caption, image URL, or link URL before submitting.')
+    if (!caption.trim() && !mediaFile && !imageUrl.trim() && !linkUrl.trim()) {
+      setError('Add a caption, upload an image/video, or enter an image/link URL before submitting.')
       setNotice('')
       return
     }
@@ -159,9 +264,15 @@ export default function CreatePostPage() {
         facebook_page_id: selectedPage.id,
         title: title.trim() || null,
         content: caption.trim(),
+        file: mediaFile,
         media_url: imageUrl.trim() || null,
         link_url: linkUrl.trim() || null,
       })
+      return
+    }
+
+    if (mediaFile) {
+      setError('Direct image/video file upload works with Publish Now. For scheduled posts or drafts, remove the file and use a Public Image URL or Link URL.')
       return
     }
 
@@ -188,16 +299,6 @@ export default function CreatePostPage() {
           />
         }
       />
-
-      <div className="mj-surface-subtle flex items-start gap-2 rounded-xl px-4 py-3 text-xs" style={{ color: 'var(--text-secondary)' }}>
-        <Info className="mt-0.5 h-4 w-4 shrink-0" style={{ color: 'var(--text-primary)' }} aria-hidden="true" />
-        <span>
-          Invited <strong>MODERATOR</strong> members can create, schedule, and publish real Facebook Page
-          posts <strong>through MJ Management</strong> using the Owner&apos;s encrypted Page token.
-          Inviting someone here does <strong>not</strong> assign a native Facebook Page role on{' '}
-          <span className="font-mono">facebook.com</span>.
-        </span>
-      </div>
 
       {isViewer && (
         <div
@@ -328,33 +429,108 @@ export default function CreatePostPage() {
               </p>
             </div>
 
+            {/* Direct Image / Video File Upload */}
+            <div className="space-y-2">
+              <label className="flex items-center gap-1.5 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                Upload Image or Video (optional · Publish Now)
+              </label>
+              <input
+                ref={fileInputRef}
+                id="post-media-file"
+                type="file"
+                accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,video/mp4,video/quicktime,video/webm,video/x-msvideo,video/mpeg"
+                onChange={handleFileChange}
+                className="hidden"
+              />
+
+              {mediaFile ? (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    borderColor: 'var(--border-strong)',
+                  }}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    {mediaKind === 'video' ? (
+                      <Film className="h-4 w-4 shrink-0" style={{ color: 'var(--text-primary)' }} aria-hidden="true" />
+                    ) : (
+                      <Image className="h-4 w-4 shrink-0" style={{ color: 'var(--text-primary)' }} aria-hidden="true" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {mediaFile.name}
+                      </p>
+                      <p className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                        {mediaKind === 'video' ? 'Video' : 'Image'} · {formatFileSize(mediaFile.size)}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={clearSelectedFile}
+                    className="mj-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                    Remove
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={busy || isViewer}
+                  className="flex w-full cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed px-4 py-5 text-center transition-colors disabled:opacity-50"
+                  style={{
+                    borderColor: 'var(--border-strong)',
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <div className="flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
+                    <Image className="h-4 w-4" aria-hidden="true" />
+                    <Film className="h-4 w-4" aria-hidden="true" />
+                  </div>
+                  <span className="text-xs font-medium">
+                    Choose an image or video from your device
+                  </span>
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    Image: JPG/PNG/GIF/WEBP (max 8 MB) · Video: MP4/MOV/WEBM (max 20 MB)
+                  </span>
+                </button>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label htmlFor="post-image-url" className="mb-1 flex items-center gap-1.5 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                   <Image className="h-3.5 w-3.5" aria-hidden="true" />
-                  Public Image URL (optional)
+                  Or Public Image URL
                 </label>
                 <input
                   id="post-image-url"
                   type="url"
+                  disabled={Boolean(mediaFile)}
                   value={imageUrl}
                   onChange={(e) => setImageUrl(e.target.value)}
                   placeholder="https://example.com/photo.jpg"
-                  className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+                  className="mj-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-50"
                 />
               </div>
               <div>
                 <label htmlFor="post-link-url" className="mb-1 flex items-center gap-1.5 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                   <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  Link URL (optional)
+                  Or Link URL
                 </label>
                 <input
                   id="post-link-url"
                   type="url"
+                  disabled={Boolean(mediaFile)}
                   value={linkUrl}
                   onChange={(e) => setLinkUrl(e.target.value)}
                   placeholder="https://yourstore.com/product"
-                  className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+                  className="mj-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-50"
                 />
               </div>
             </div>
@@ -394,7 +570,13 @@ export default function CreatePostPage() {
                 className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{publishMutation.isPending ? 'Publishing...' : 'Publish Now'}</span>
+                <span>
+                  {publishMutation.isPending
+                    ? mediaKind === 'video'
+                      ? 'Uploading video...'
+                      : 'Publishing...'
+                    : 'Publish Now'}
+                </span>
               </button>
               <button
                 type="button"
@@ -445,7 +627,23 @@ export default function CreatePostPage() {
               <p className="whitespace-pre-wrap text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>
                 {caption.trim() || 'Your post caption will appear here.'}
               </p>
-              {imageUrl.trim() && (
+              {mediaPreviewUrl && mediaKind === 'image' && (
+                <img
+                  src={mediaPreviewUrl}
+                  alt="Selected post preview"
+                  className="max-h-64 w-full rounded-lg border object-cover"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                />
+              )}
+              {mediaPreviewUrl && mediaKind === 'video' && (
+                <video
+                  src={mediaPreviewUrl}
+                  controls
+                  className="max-h-64 w-full rounded-lg border bg-black"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                />
+              )}
+              {!mediaPreviewUrl && imageUrl.trim() && (
                 <img
                   src={imageUrl.trim()}
                   alt="Post preview"
@@ -453,16 +651,15 @@ export default function CreatePostPage() {
                   style={{ borderColor: 'var(--border-subtle)' }}
                 />
               )}
-              {linkUrl.trim() && (
+              {!mediaPreviewUrl && linkUrl.trim() && (
                 <p className="truncate rounded-lg border px-2.5 py-1.5 font-mono text-[11px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}>
                   {linkUrl.trim()}
                 </p>
               )}
             </div>
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Note: Scheduled posts are saved in your workspace queue; automatic timed cron publishing
-              is deferred until a background publisher worker is enabled. Use <strong>Publish Now</strong>{' '}
-              for immediate live Facebook posting.
+              Direct image/video file uploads publish immediately via <strong>Publish Now</strong>.
+              For scheduled posts or drafts, use a Public Image URL or Link URL.
             </p>
           </section>
         </div>

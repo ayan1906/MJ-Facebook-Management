@@ -1,3 +1,4 @@
+import base64
 from datetime import datetime, timedelta, timezone
 import json
 import uuid
@@ -492,3 +493,89 @@ def test_publish_existing_post_distinguishes_text_image_and_link(mod_env, monkey
         assert recorded[idx]["message"] == label
         assert recorded[idx]["image_url"] == expected_img
         assert recorded[idx]["link"] == expected_link
+
+
+def test_publish_media_upload_image_video_and_validation(mod_env, monkeypatch):
+    client = mod_env["client"]
+    SessionLocal = mod_env["SessionLocal"]
+    owner = mod_env["create_user"]("upload-owner@brand.test", "Upload Owner", plan_slug="pro")
+
+    with SessionLocal() as db:
+        page = FacebookPage(
+            workspace_id=owner["workspace_id"],
+            connected_by_user_id=owner["user_id"],
+            fb_page_id="fb_upload_page",
+            name="Upload Page",
+            encrypted_page_access_token=encrypt_token("EAAB_UPLOAD_TOKEN"),
+            granted_permissions=json.dumps(["pages_show_list", "pages_manage_posts"]),
+            connection_status="connected",
+            is_connected=True,
+            token_is_valid=True,
+        )
+        db.add(page)
+        db.commit()
+        page_id = str(page.id)
+
+    uploads = []
+
+    def fake_upload(fb_page_id, _token, *, media_bytes, filename, content_type, media_kind, message="", title=None):
+        uploads.append({
+            "fb_page_id": fb_page_id,
+            "size": len(media_bytes),
+            "filename": filename,
+            "content_type": content_type,
+            "media_kind": media_kind,
+            "message": message,
+        })
+        return {"meta_post_id": f"{fb_page_id}_up_{len(uploads)}", "raw_id": str(len(uploads))}
+
+    monkeypatch.setattr("app.api.v1.scheduled_posts.publish_facebook_page_media_upload", fake_upload)
+
+    # Unsupported MIME rejected
+    r_bad = client.post(
+        "/api/v1/scheduled-posts/publish-media-now",
+        json={
+            "facebook_page_id": page_id,
+            "filename": "notes.txt",
+            "content_type": "text/plain",
+            "media_base64": base64.b64encode(b"hello").decode("ascii"),
+        },
+        headers=owner["headers"],
+    )
+    assert r_bad.status_code == 400
+
+    # Image upload succeeds
+    r_img = client.post(
+        "/api/v1/scheduled-posts/publish-media-now",
+        json={
+            "facebook_page_id": page_id,
+            "content": "Fresh photo",
+            "filename": "offer.png",
+            "content_type": "image/png",
+            "media_base64": base64.b64encode(b"fake-png-bytes").decode("ascii"),
+        },
+        headers=owner["headers"],
+    )
+    assert r_img.status_code == 201
+    assert r_img.json()["status"] == "published"
+    assert r_img.json()["meta_post_id"] == "fb_upload_page_up_1"
+    assert "EAAB_UPLOAD_TOKEN" not in r_img.text
+
+    # Video upload succeeds
+    r_vid = client.post(
+        "/api/v1/scheduled-posts/publish-media-now",
+        json={
+            "facebook_page_id": page_id,
+            "title": "Demo reel",
+            "content": "Watch this",
+            "filename": "clip.mp4",
+            "content_type": "video/mp4",
+            "media_base64": base64.b64encode(b"fake-mp4-bytes").decode("ascii"),
+        },
+        headers=owner["headers"],
+    )
+    assert r_vid.status_code == 201
+    assert r_vid.json()["meta_post_id"] == "fb_upload_page_up_2"
+    assert len(uploads) == 2
+    assert uploads[0]["media_kind"] == "image"
+    assert uploads[1]["media_kind"] == "video"

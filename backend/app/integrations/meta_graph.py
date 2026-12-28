@@ -855,4 +855,75 @@ def delete_facebook_page_post(fb_post_id: str, page_access_token: str) -> bool:
     return bool(data.get("success", True))
 
 
+def publish_facebook_page_media_upload(
+    fb_page_id: str,
+    page_access_token: str,
+    *,
+    media_bytes: bytes,
+    filename: str,
+    content_type: str,
+    media_kind: str,
+    message: str = "",
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Publish an uploaded image or video file directly to a Facebook Page via Graph API.
+
+    Uses `/{page_id}/photos` for images and `graph-video.facebook.com/.../{page_id}/videos`
+    for videos. Never logs tokens or binary media bytes.
+    """
+    cleaned_page_id = (fb_page_id or "").strip()
+    if not cleaned_page_id:
+        raise MetaGraphError("Facebook Page ID is missing.", category="invalid_request")
+    if not page_access_token:
+        raise MetaGraphError(
+            "Facebook Page access token is missing.",
+            category="needs_reauth",
+            is_auth_error=True,
+        )
+    if not media_bytes:
+        raise MetaGraphError("Uploaded media file is empty.", category="invalid_request")
+
+    settings = get_settings()
+    version = settings.meta_graph_api_version.strip() or "v27.0"
+    cleaned_msg = (message or "").strip()
+    cleaned_title = (title or "").strip()
+    safe_name = (filename or ("upload.mp4" if media_kind == "video" else "upload.jpg")).strip()
+
+    if media_kind == "video":
+        url = f"https://graph-video.facebook.com/{version}/{cleaned_page_id}/videos"
+        form_data: dict[str, str] = {"access_token": page_access_token}
+        if cleaned_msg:
+            form_data["description"] = cleaned_msg
+        if cleaned_title:
+            form_data["title"] = cleaned_title
+        timeout_sec = 120.0
+    elif media_kind == "image":
+        url = f"{_graph_base_url()}/{cleaned_page_id}/photos"
+        form_data = {"access_token": page_access_token}
+        if cleaned_msg:
+            form_data["caption"] = cleaned_msg
+        timeout_sec = 45.0
+    else:
+        raise MetaGraphError("Unsupported media type. Use image or video.", category="invalid_request")
+
+    files = {"source": (safe_name, media_bytes, content_type)}
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout_sec, connect=8.0)) as client:
+            resp = client.post(url, data=form_data, files=files)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        raise MetaGraphError(
+            "Unable to reach Meta before uploading the media post.",
+            category="temporary_error",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise MetaGraphError(
+            "Media upload timed out before Meta confirmed publishing. Verify on Facebook before retrying.",
+            category="ambiguous_timeout",
+        ) from exc
+
+    data = _raise_for_meta_error(resp, f"Failed to publish {media_kind} to Facebook Page.")
+    post_id = str(data.get("post_id") or data.get("id") or "").strip()
+    return {"meta_post_id": post_id or None, "raw_id": str(data.get("id") or "").strip() or None}
+
+
 
