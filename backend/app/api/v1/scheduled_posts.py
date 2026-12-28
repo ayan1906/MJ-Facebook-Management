@@ -1,6 +1,9 @@
 from datetime import datetime, timezone
+import json
 from typing import Any, Optional
+from urllib.parse import parse_qs, urlparse
 import uuid
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,7 +35,86 @@ from app.services.usage_service import (
 router = APIRouter(prefix="/scheduled-posts", tags=["scheduled-posts"])
 
 CREATE_ALLOWED_STATUSES = ("draft", "scheduled")
+DHAKA_TZ = ZoneInfo("Asia/Dhaka")
+_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+_IMAGE_FORMAT_VALUES = {"jpg", "jpeg", "png", "gif", "webp", "bmp"}
 require_post_editor = require_workspace_role(ROLE_OWNER, ROLE_ADMIN, ROLE_MODERATOR)
+
+
+def _parse_granted_permissions(raw: Optional[str]) -> set[str]:
+    """Parse Facebook Page granted permissions safely from JSON array or legacy CSV.
+
+    Returns a normalized lowercase set of permission names.
+    Malformed, None, empty, or unexpected structures fail closed as an empty set.
+    """
+    if not isinstance(raw, str):
+        return set()
+    cleaned = raw.strip()
+    if not cleaned:
+        return set()
+
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        # Reject corrupted JSON-like payloads instead of falling back to CSV splitting.
+        if cleaned[0] in "[{":
+            return set()
+        return {part.strip().lower() for part in cleaned.split(",") if part.strip()}
+
+    if isinstance(parsed, list):
+        return {
+            item.strip().lower()
+            for item in parsed
+            if isinstance(item, str) and item.strip()
+        }
+    if isinstance(parsed, str):
+        inner = parsed.strip()
+        if not inner or inner[0] in "[{":
+            return set()
+        return {part.strip().lower() for part in inner.split(",") if part.strip()}
+    return set()
+
+
+def _validate_scheduled_for_future(raw_dt: datetime) -> datetime:
+    """Validate that scheduled_for is in the future in Asia/Dhaka timezone.
+
+    Naive timestamps are interpreted as Asia/Dhaka local time before comparing
+    against the current Asia/Dhaka time, and returned normalized to UTC.
+    """
+    if raw_dt.tzinfo is None:
+        dt_dhaka = raw_dt.replace(tzinfo=DHAKA_TZ)
+    else:
+        dt_dhaka = raw_dt.astimezone(DHAKA_TZ)
+
+    now_dhaka = datetime.now(DHAKA_TZ)
+    if dt_dhaka <= now_dhaka:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Scheduled time must be in the future (Asia/Dhaka timezone).",
+        )
+    return dt_dhaka.astimezone(timezone.utc)
+
+
+def _classify_media_url(url: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Split a stored media_url into (image_url, link_url) for Meta publishing."""
+    if not url:
+        return None, None
+    cleaned = url.strip()
+    if not cleaned:
+        return None, None
+
+    parsed = urlparse(cleaned)
+    path_lower = (parsed.path or "").lower()
+    if path_lower.endswith(_IMAGE_EXTENSIONS):
+        return cleaned, None
+
+    query = parse_qs(parsed.query or "")
+    for key in ("format", "fm", "ext"):
+        for val in query.get(key, []):
+            if val.strip().lower().lstrip(".") in _IMAGE_FORMAT_VALUES:
+                return cleaned, None
+
+    return None, cleaned
 
 
 class ScheduledPostCreate(BaseModel):
@@ -84,13 +166,12 @@ def _validate_page_for_publish(page: FacebookPage) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No Page access token stored for this Facebook Page.",
         )
-    if page.granted_permissions and page.granted_permissions.strip():
-        perms = {p.strip() for p in page.granted_permissions.split(",") if p.strip()}
-        if "pages_manage_posts" not in perms:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="This Facebook Page is missing the 'pages_manage_posts' permission. Ask the workspace owner to reconnect the Page to enable posting.",
-            )
+    perms = _parse_granted_permissions(page.granted_permissions)
+    if "pages_manage_posts" not in perms:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This Facebook Page is missing the 'pages_manage_posts' permission. Ask the workspace owner to reconnect the Page to enable posting.",
+        )
     try:
         return decrypt_token(page.encrypted_page_access_token)
     except Exception as exc:
@@ -150,6 +231,9 @@ def _serialize_scheduled_post(post: ScheduledPost) -> dict[str, Any]:
         "status": post.status,
         "error_message": post.error_message,
         "published_at": ensure_utc(post.published_at).isoformat() if post.published_at else None,
+        "meta_post_id": post.meta_post_id,
+        "attempt_count": int(post.attempt_count or 0),
+        "next_retry_at": ensure_utc(post.next_retry_at).isoformat() if post.next_retry_at else None,
         "created_at": ensure_utc(post.created_at).isoformat() if post.created_at else None,
         "updated_at": ensure_utc(post.updated_at).isoformat() if post.updated_at else None,
     }
@@ -250,6 +334,7 @@ def create_scheduled_post(
         )
     cleaned_title = (payload.title or "").strip() or None
     cleaned_media = _validate_media_url(payload.media_url)
+    scheduled_for_utc = _validate_scheduled_for_future(payload.scheduled_for)
 
     page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
 
@@ -276,7 +361,7 @@ def create_scheduled_post(
         title=cleaned_title,
         content=cleaned_content,
         media_url=cleaned_media,
-        scheduled_for=ensure_utc(payload.scheduled_for),
+        scheduled_for=scheduled_for_utc,
         status=post_status,
     )
     db.add(post)
@@ -364,6 +449,7 @@ def publish_post_now(
         status=post_status,
         error_message=error_message,
         published_at=published_at,
+        meta_post_id=meta_post_id,
     )
     db.add(post)
     db.flush()
@@ -419,12 +505,14 @@ def publish_existing_post(
     assert page is not None
     page_token = _validate_page_for_publish(page)
 
+    image_url, link_url = _classify_media_url(post.media_url)
     try:
         result = publish_facebook_page_post(
             page.fb_page_id,
             page_token,
             message=post.content,
-            image_url=post.media_url,
+            link=link_url,
+            image_url=image_url,
         )
     except MetaGraphError as exc:
         post.status = "failed"
@@ -438,6 +526,10 @@ def publish_existing_post(
     post.status = "published"
     post.error_message = None
     post.published_at = datetime.now(timezone.utc)
+    post.meta_post_id = result.get("meta_post_id")
+    post.next_retry_at = None
+    post.locked_at = None
+    post.locked_by = None
     db.commit()
     db.refresh(post)
     post.facebook_page = page
@@ -487,7 +579,7 @@ def update_scheduled_post(
     if "media_url" in fields:
         post.media_url = _validate_media_url(payload.media_url)
     if "scheduled_for" in fields and payload.scheduled_for is not None:
-        post.scheduled_for = ensure_utc(payload.scheduled_for)
+        post.scheduled_for = _validate_scheduled_for_future(payload.scheduled_for)
     if "status" in fields and payload.status is not None:
         next_status = payload.status.strip().lower()
         if next_status not in SCHEDULED_POST_STATUSES:

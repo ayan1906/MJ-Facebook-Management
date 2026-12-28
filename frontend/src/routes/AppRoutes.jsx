@@ -47,6 +47,7 @@ import AuthCallbackPage from '../pages/auth/AuthCallbackPage'
 import ResetPasswordPage from '../pages/auth/ResetPasswordPage'
 import DataDeletionPage from '../pages/legal/DataDeletionPage'
 import PrivacyPolicyPage from '../pages/legal/PrivacyPolicyPage'
+import TermsOfServicePage from '../pages/legal/TermsOfServicePage'
 
 export default function AppRoutes() {
   return (
@@ -54,6 +55,7 @@ export default function AppRoutes() {
       <Routes>
         <Route path="/" element={<RoleHomeRedirect />} />
         <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
+        <Route path="/terms" element={<TermsOfServicePage />} />
         <Route path="/data-deletion" element={<DataDeletionPage />} />
 
         <Route element={<PublicOnlyRoute />}>

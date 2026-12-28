@@ -817,10 +817,18 @@ def publish_facebook_page_post(
 
     try:
         resp = _get_shared_http_client().post(url, data=form_data)
-    except httpx.HTTPError as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        # Connection failed before the request body reached Meta; safe for bounded retry.
         raise MetaGraphError(
-            "Meta service is temporarily unreachable.",
+            "Unable to reach Meta before submitting the post.",
             category="temporary_error",
+        ) from exc
+    except httpx.HTTPError as exc:
+        # Timeout/disconnect after request dispatch may have been accepted by Meta;
+        # callers MUST NOT blindly retry without manual review.
+        raise MetaGraphError(
+            "Publishing timed out before Meta confirmed the result. Verify on Facebook before retrying.",
+            category="ambiguous_timeout",
         ) from exc
 
     data = _raise_for_meta_error(resp, "Failed to publish post to Facebook Page.")

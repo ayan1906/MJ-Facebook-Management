@@ -21,14 +21,15 @@ export default function PrivacyPolicyPage() {
     <LegalLayout
       title="Privacy Policy"
       subtitle="How MJ collects, protects, uses, and deletes account and Facebook Page data."
-      updatedAt="December 25, 2026"
+      updatedAt="December 28, 2026"
     >
       <Section title="1. Overview">
         <p>
           MJ Page Management Platform (&ldquo;MJ&rdquo;, &ldquo;we&rdquo;, &ldquo;our&rdquo;) helps
-          businesses connect Facebook Pages and manage post comment responses inside a dedicated
-          workspace. This Privacy Policy explains what information we handle when you use MJ or
-          connect a Facebook Page through Meta OAuth.
+          businesses connect Facebook Pages and manage comments, Messenger conversations, scheduled
+          posts, team collaboration, and workspace analytics inside an isolated workspace. This
+          Privacy Policy explains what information we handle when you use MJ or connect a Facebook
+          Page through Meta OAuth.
         </p>
       </Section>
 
@@ -36,8 +37,8 @@ export default function PrivacyPolicyPage() {
         <ul className="list-disc pl-5 space-y-1.5">
           <li>
             <strong>Account &amp; Workspace Information:</strong> Email address, full name, optional
-            profile details you submit (phone number, business name, address, bio, avatar URL), and
-            workspace name.
+            profile details you submit (phone number, business name, address, bio, avatar URL),
+            workspace name, and team membership roles.
           </li>
           <li>
             <strong>Facebook OAuth &amp; Page Metadata:</strong> When you connect Facebook, Meta
@@ -52,27 +53,43 @@ export default function PrivacyPolicyPage() {
           </li>
           <li>
             <strong>Facebook Comments &amp; Replies:</strong> When your connected Page is subscribed
-            to Page <code>feed</code> webhook events, MJ processes comment IDs, post IDs, comment
-            message text, sender name/ID (only when provided by Meta), event timestamps, matched
-            reply rules, reply text, Meta reply IDs, and processing statuses/errors.
+            to Page <code>feed</code> webhook events (or synchronized via Graph API), MJ processes
+            comment IDs, post IDs, post caption context, comment message text, sender name/ID (when
+            provided by Meta), timestamps, reply mode, matched rules, reply text, Meta reply IDs,
+            and processing statuses/errors.
           </li>
           <li>
-            <strong>Messenger Data:</strong> Automated Messenger processing is <strong>not</strong>{' '}
-            currently active. Although the <code>pages_messaging</code> permission may be listed
-            during OAuth setup for planned functionality, MJ does not actively read, store, or reply
-            to Messenger conversations at this time.
+            <strong>Facebook Messenger Data:</strong> When <code>pages_messaging</code> is granted
+            and subscribed, MJ processes conversation IDs, participant Page-scoped IDs (PSIDs),
+            message text, attachments metadata, timestamps, 24-hour messaging window status, and
+            delivery statuses strictly to display conversations and send replies from your Page.
+          </li>
+          <li>
+            <strong>Customer Contact Details:</strong> When a customer voluntarily shares contact
+            information (such as phone number or email) inside a comment or Messenger conversation,
+            MJ may extract and store it inside that workspace&apos;s Audience &amp; Customers list.
+          </li>
+          <li>
+            <strong>Posts &amp; Scheduling Data:</strong> Post titles, captions, optional media or
+            link URLs, scheduled times (stored in UTC and accepted in Asia/Dhaka), publishing
+            statuses, and returned Meta post IDs.
+          </li>
+          <li>
+            <strong>BYOK AI Credentials &amp; Instructions:</strong> If you enable AI replies, you
+            provide your own API key (Gemini, OpenAI, OpenRouter, or xKiro). API keys are encrypted
+            at rest and never returned in full to the frontend.
           </li>
         </ul>
       </Section>
 
       <Section title="3. How We Use Information">
         <ul className="list-disc pl-5 space-y-1.5">
-          <li>Authenticate you into your MJ workspace and enforce workspace isolation.</li>
+          <li>Authenticate you into your MJ workspace and enforce strict workspace isolation.</li>
           <li>Discover, connect, synchronize, and monitor the health of your Facebook Pages.</li>
           <li>Subscribe connected Pages to Meta webhook events when authorized.</li>
-          <li>Evaluate your configured keyword rules or fallback default reply for incoming comments.</li>
-          <li>Post replies to Facebook comments via the official Meta Graph API when automation is enabled or when you send a manual reply.</li>
-          <li>Display real database-backed analytics, reply history, and error logs inside your workspace dashboard.</li>
+          <li>Process incoming comments and Messenger messages and send manual, rule-based, or AI-assisted replies strictly within Meta&apos;s platform rules (including the 24-hour Messenger window).</li>
+          <li>Publish or schedule posts to connected Facebook Pages when authorized with <code>pages_manage_posts</code>.</li>
+          <li>Display real database-backed analytics, usage meters, reply history, and error logs inside your workspace dashboard.</li>
         </ul>
         <p>
           We do <strong>not</strong> sell your personal data, use Facebook data for advertising
@@ -87,13 +104,14 @@ export default function PrivacyPolicyPage() {
             handled through Supabase Auth.
           </li>
           <li>
-            Facebook Page access tokens are encrypted at rest using Fernet symmetric authenticated
-            encryption with a server-side key and decrypted only on the backend when calling Meta
-            Graph API.
+            Facebook Page access tokens and BYOK AI provider keys are encrypted at rest using Fernet
+            symmetric authenticated encryption with a server-side key and decrypted only on the
+            backend when calling authorized APIs.
           </li>
           <li>
-            Incoming Meta webhook requests are validated using HMAC-SHA256 signature verification
-            (<code>X-Hub-Signature-256</code>) against our server-side App Secret.
+            Incoming Meta webhooks and signed callbacks (<code>deauthorize</code> and{' '}
+            <code>data-deletion</code>) are validated using HMAC-SHA256 signature verification
+            against our server-side App Secret.
           </li>
           <li>
             Every customer API request enforces server-side authentication and workspace isolation.
@@ -111,10 +129,16 @@ export default function PrivacyPolicyPage() {
         <ul className="list-disc pl-5 space-y-1.5">
           <li>
             <strong>Meta Platforms (Facebook Graph API):</strong> To authenticate Pages, verify
-            tokens, manage webhook subscriptions, read eligible comment details, and post replies.
+            tokens, manage webhook subscriptions, read eligible comment/message details, post
+            replies, and publish authorized Page posts.
           </li>
           <li>
             <strong>Supabase:</strong> For database hosting and user authentication.
+          </li>
+          <li>
+            <strong>Configured AI Providers (only if enabled by the workspace):</strong> Incoming
+            message/comment context and your configured system instructions are sent to the AI
+            provider you explicitly activate with your own API key.
           </li>
         </ul>
       </Section>
@@ -130,8 +154,7 @@ export default function PrivacyPolicyPage() {
             revocations, and data access expiration windows.
           </li>
           <li>
-            Account, comment, rule, and reply log records remain in your workspace until removed by
-            your deletion request.
+            Workspace records remain stored until removed by your deletion request.
           </li>
         </ul>
       </Section>
@@ -151,7 +174,11 @@ export default function PrivacyPolicyPage() {
       <Section title="8. Policy Updates &amp; Contact">
         <p>
           We may update this Privacy Policy as MJ features evolve. Any changes will be reflected by
-          the &ldquo;Last updated&rdquo; date above. For privacy questions or data requests, contact:{' '}
+          the &ldquo;Last updated&rdquo; date above. Review our{' '}
+          <Link to="/terms" className="font-medium underline" style={{ color: 'var(--text-primary)' }}>
+            Terms of Service
+          </Link>{' '}
+          or contact us at:{' '}
           <a
             href={`mailto:${CONTACT_EMAIL}`}
             className="font-medium underline"

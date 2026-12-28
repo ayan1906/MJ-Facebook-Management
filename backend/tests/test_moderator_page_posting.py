@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import json
 import uuid
+from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -161,7 +163,13 @@ def test_invited_moderator_joins_owner_workspace_and_publishes_real_fb_post(mod_
             fb_page_id="fb_page_999",
             name="Brand Official Page",
             encrypted_page_access_token=encrypt_token(raw_page_token),
-            granted_permissions="pages_show_list,pages_read_engagement,pages_manage_engagement,pages_messaging,pages_manage_posts",
+            granted_permissions=json.dumps([
+                "pages_show_list",
+                "pages_read_engagement",
+                "pages_manage_engagement",
+                "pages_messaging",
+                "pages_manage_posts",
+            ]),
             connection_status="connected",
             is_connected=True,
             token_is_valid=True,
@@ -172,7 +180,7 @@ def test_invited_moderator_joins_owner_workspace_and_publishes_real_fb_post(mod_
             fb_page_id="fb_page_noperm",
             name="Legacy Page No Post Perm",
             encrypted_page_access_token=encrypt_token(raw_page_token),
-            granted_permissions="pages_show_list,pages_manage_engagement",
+            granted_permissions=json.dumps(["pages_show_list", "pages_manage_engagement"]),
             connection_status="connected",
             is_connected=True,
             token_is_valid=True,
@@ -316,3 +324,171 @@ def test_invited_moderator_joins_owner_workspace_and_publishes_real_fb_post(mod_
         ).status_code
         == 403
     )
+
+
+@pytest.mark.parametrize(
+    "raw_perms,expected_status",
+    [
+        (json.dumps(["pages_show_list", "pages_manage_posts"]), 201),
+        (json.dumps(["  PAGES_MANAGE_POSTS  ", "pages_show_list"]), 201),
+        ("pages_show_list, pages_manage_posts", 201),
+        ("pages_show_list, PAGES_MANAGE_POSTS ", 201),
+        (json.dumps(["pages_show_list", "pages_manage_engagement"]), 403),
+        (json.dumps([]), 403),
+        ("", 403),
+        (None, 403),
+        ('["pages_manage_posts', 403),
+        ('{"pages_manage_posts": true}', 403),
+        ("pages_show_list,pages_messaging", 403),
+    ],
+)
+def test_publish_permission_parsing_formats_and_fail_closed(
+    mod_env, monkeypatch, raw_perms, expected_status
+):
+    client = mod_env["client"]
+    SessionLocal = mod_env["SessionLocal"]
+    owner = mod_env["create_user"]("perm-owner@brand.test", "Perm Owner", plan_slug="pro")
+
+    with SessionLocal() as db:
+        page = FacebookPage(
+            workspace_id=owner["workspace_id"],
+            connected_by_user_id=owner["user_id"],
+            fb_page_id=f"fb_perm_{uuid.uuid4().hex[:8]}",
+            name="Perm Test Page",
+            encrypted_page_access_token=encrypt_token("EAAB_PERM_TEST_TOKEN"),
+            granted_permissions=raw_perms,
+            connection_status="connected",
+            is_connected=True,
+            token_is_valid=True,
+        )
+        db.add(page)
+        db.commit()
+        page_id = str(page.id)
+
+    monkeypatch.setattr(
+        "app.api.v1.scheduled_posts.publish_facebook_page_post",
+        lambda *_args, **_kwargs: {"meta_post_id": "fb_meta_1", "raw_id": "1"},
+    )
+
+    resp = client.post(
+        "/api/v1/scheduled-posts/publish-now",
+        json={"facebook_page_id": page_id, "content": "Permission test post"},
+        headers=owner["headers"],
+    )
+    assert resp.status_code == expected_status
+    if expected_status == 403:
+        assert "pages_manage_posts" in resp.json()["detail"]
+
+
+def test_scheduled_for_rejects_past_dates_in_asia_dhaka(mod_env):
+    client = mod_env["client"]
+    dhaka = ZoneInfo("Asia/Dhaka")
+    owner = mod_env["create_user"]("sched-owner@brand.test", "Schedule Owner", plan_slug="pro")
+
+    past_aware = (datetime.now(dhaka) - timedelta(minutes=5)).isoformat()
+    past_naive = (datetime.now(dhaka) - timedelta(hours=1)).replace(tzinfo=None).isoformat()
+    future_aware = (datetime.now(dhaka) + timedelta(hours=2)).isoformat()
+    future_naive = (datetime.now(dhaka) + timedelta(hours=3)).replace(tzinfo=None).isoformat()
+
+    # Past aware timestamp rejected on create
+    r_past = client.post(
+        "/api/v1/scheduled-posts",
+        json={"content": "Past aware", "scheduled_for": past_aware, "status": "scheduled"},
+        headers=owner["headers"],
+    )
+    assert r_past.status_code == 400
+    assert "future" in r_past.json()["detail"].lower()
+    assert "asia/dhaka" in r_past.json()["detail"].lower()
+
+    # Past naive Asia/Dhaka timestamp rejected on create
+    r_past_naive = client.post(
+        "/api/v1/scheduled-posts",
+        json={"content": "Past naive", "scheduled_for": past_naive, "status": "draft"},
+        headers=owner["headers"],
+    )
+    assert r_past_naive.status_code == 400
+
+    # Future aware schedule succeeds
+    r_ok = client.post(
+        "/api/v1/scheduled-posts",
+        json={"content": "Future aware", "scheduled_for": future_aware, "status": "scheduled"},
+        headers=owner["headers"],
+    )
+    assert r_ok.status_code == 201
+    post_id = r_ok.json()["id"]
+
+    # Past timestamp rejected on update
+    r_patch_past = client.patch(
+        f"/api/v1/scheduled-posts/{post_id}",
+        json={"scheduled_for": past_aware},
+        headers=owner["headers"],
+    )
+    assert r_patch_past.status_code == 400
+    assert "future" in r_patch_past.json()["detail"].lower()
+
+    # Future naive Asia/Dhaka timestamp succeeds on update
+    r_patch_ok = client.patch(
+        f"/api/v1/scheduled-posts/{post_id}",
+        json={"scheduled_for": future_naive},
+        headers=owner["headers"],
+    )
+    assert r_patch_ok.status_code == 200
+
+
+def test_publish_existing_post_distinguishes_text_image_and_link(mod_env, monkeypatch):
+    client = mod_env["client"]
+    SessionLocal = mod_env["SessionLocal"]
+    owner = mod_env["create_user"]("media-owner@brand.test", "Media Owner", plan_slug="pro")
+
+    with SessionLocal() as db:
+        page = FacebookPage(
+            workspace_id=owner["workspace_id"],
+            connected_by_user_id=owner["user_id"],
+            fb_page_id="fb_media_page",
+            name="Media Page",
+            encrypted_page_access_token=encrypt_token("EAAB_MEDIA_TOKEN"),
+            granted_permissions=json.dumps(["pages_show_list", "pages_manage_posts"]),
+            connection_status="connected",
+            is_connected=True,
+            token_is_valid=True,
+        )
+        db.add(page)
+        db.commit()
+        page_id = str(page.id)
+
+    recorded = []
+
+    def fake_publish(fb_page_id, _token, *, message, link=None, image_url=None):
+        recorded.append({"message": message, "link": link, "image_url": image_url})
+        return {"meta_post_id": f"{fb_page_id}_{len(recorded)}", "raw_id": str(len(recorded))}
+
+    monkeypatch.setattr("app.api.v1.scheduled_posts.publish_facebook_page_post", fake_publish)
+    future_iso = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+
+    cases = [
+        ("Text only", None, None, None),
+        ("Photo post", "https://cdn.example.com/banner.jpg", "https://cdn.example.com/banner.jpg", None),
+        ("Query photo", "https://images.example.com/asset?id=12&format=webp", "https://images.example.com/asset?id=12&format=webp", None),
+        ("Link post", "https://example.com/blog/launch-offer", None, "https://example.com/blog/launch-offer"),
+    ]
+
+    for idx, (label, media_url, expected_img, expected_link) in enumerate(cases):
+        r_create = client.post(
+            "/api/v1/scheduled-posts",
+            json={
+                "facebook_page_id": page_id,
+                "content": label,
+                "media_url": media_url,
+                "scheduled_for": future_iso,
+                "status": "draft",
+            },
+            headers=owner["headers"],
+        )
+        assert r_create.status_code == 201
+        post_id = r_create.json()["id"]
+
+        r_pub = client.post(f"/api/v1/scheduled-posts/{post_id}/publish", headers=owner["headers"])
+        assert r_pub.status_code == 200
+        assert recorded[idx]["message"] == label
+        assert recorded[idx]["image_url"] == expected_img
+        assert recorded[idx]["link"] == expected_link

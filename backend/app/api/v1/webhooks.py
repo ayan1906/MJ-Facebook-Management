@@ -1,8 +1,11 @@
-from datetime import datetime
-import json
+import base64
+from datetime import datetime, timezone
+import hashlib
 import hmac
+import json
 import logging
 from typing import Any
+from urllib.parse import parse_qs
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
@@ -209,4 +212,219 @@ async def receive_meta_webhook(
         "status": "accepted",
         "accepted": total_accepted,
         "duplicates": duplicate_count,
+    }
+
+
+def _b64url_decode(value: str) -> bytes:
+    padding = "=" * ((4 - (len(value) % 4)) % 4)
+    return base64.urlsafe_b64decode(value + padding)
+
+
+def _verify_meta_signed_request(signed_request: str, app_secret: str) -> dict[str, Any]:
+    """Verify Meta's HMAC-SHA256 signed_request parameter in constant time.
+
+    Never exposes app_secret or raw signed_request payloads in error details.
+    """
+    cleaned = (signed_request or "").strip()
+    if not cleaned or "." not in cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing or malformed signed_request.",
+        )
+
+    parts = cleaned.split(".", 1)
+    encoded_sig, encoded_payload = parts[0].strip(), parts[1].strip()
+    if not encoded_sig or not encoded_payload:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing or malformed signed_request.",
+        )
+
+    try:
+        received_sig = _b64url_decode(encoded_sig)
+        raw_payload = _b64url_decode(encoded_payload)
+        payload = json.loads(raw_payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid signed_request encoding.",
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid signed_request payload.",
+        )
+
+    alg = str(payload.get("algorithm") or "").upper()
+    if alg != "HMAC-SHA256":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported signed_request algorithm.",
+        )
+
+    expected_sig = hmac.new(
+        app_secret.encode("utf-8"),
+        encoded_payload.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    if not hmac.compare_digest(received_sig, expected_sig):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid signed_request signature.",
+        )
+
+    meta_user_id = str(payload.get("user_id") or "").strip()
+    if not meta_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="signed_request is missing user_id.",
+        )
+    return payload
+
+
+async def _extract_signed_request(request: Request) -> str:
+    """Extract `signed_request` from form-urlencoded or JSON callback bodies."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_body = await request.body()
+    if not raw_body:
+        return ""
+
+    if "application/json" in content_type:
+        try:
+            body_json = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return ""
+        if isinstance(body_json, dict):
+            return str(body_json.get("signed_request") or "").strip()
+        return ""
+
+    # Meta sends callbacks as application/x-www-form-urlencoded by default.
+    try:
+        parsed_form = parse_qs(raw_body.decode("utf-8"), keep_blank_values=False)
+    except UnicodeDecodeError:
+        return ""
+    values = parsed_form.get("signed_request") or []
+    return str(values[0]).strip() if values else ""
+
+
+def _record_meta_callback_event(
+    db: Session,
+    *,
+    kind: str,
+    prefix: str,
+    payload: dict[str, Any],
+) -> str:
+    meta_user_id = str(payload["user_id"]).strip()
+    issued_at = str(payload.get("issued_at") or "").strip()
+    user_digest = hashlib.sha256(meta_user_id.encode("utf-8")).hexdigest()[:16]
+    code_digest = hashlib.sha256(
+        f"{kind}:{meta_user_id}:{issued_at}".encode("utf-8")
+    ).hexdigest()[:16]
+    confirmation_code = f"{prefix}-{code_digest}"
+    event_key = f"{kind}:{user_digest}:{issued_at or '0'}"
+
+    existing = db.scalar(
+        select(MetaWebhookEvent.id).where(MetaWebhookEvent.event_key == event_key)
+    )
+    if existing is None:
+        safe_record = {
+            "kind": kind,
+            "user_id_sha256_prefix": user_digest,
+            "issued_at": issued_at or None,
+            "confirmation_code": confirmation_code,
+            "received_at": datetime.now(timezone.utc).isoformat(),
+            "note": (
+                "Meta app-scoped user callback recorded. "
+                "Verify ownership and clean up any linked workspace data."
+            ),
+        }
+        record = MetaWebhookEvent(
+            event_key=event_key,
+            fb_page_id=None,
+            field=kind,
+            verb="callback",
+            status="accepted",
+            payload_json=json.dumps(safe_record),
+            processed_at=None,
+        )
+        try:
+            db.add(record)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("meta_callback_commit_failed kind=%s err=%s", kind, type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Unable to record Meta callback request.",
+            ) from exc
+
+    logger.info(
+        "meta_callback_verified kind=%s confirmation_code=%s user_hash=%s",
+        kind,
+        confirmation_code,
+        user_digest,
+    )
+    return confirmation_code
+
+
+@router.post("/meta/deauthorize")
+async def meta_deauthorize_callback(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Verify and record Meta's Deauthorization Callback signed_request."""
+    app_secret = get_settings().meta_app_secret.strip()
+    if not app_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Meta App Secret is not configured.",
+        )
+
+    signed_request = await _extract_signed_request(request)
+    payload = _verify_meta_signed_request(signed_request, app_secret)
+    confirmation_code = _record_meta_callback_event(
+        db,
+        kind="deauthorize",
+        prefix="mj-deauth",
+        payload=payload,
+    )
+    return {
+        "status": "deauthorized",
+        "confirmation_code": confirmation_code,
+    }
+
+
+@router.post("/meta/data-deletion")
+async def meta_data_deletion_callback(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Verify Meta's Data Deletion Request callback and return required JSON.
+
+    Meta expects:
+      { "url": "<status_url>", "confirmation_code": "<alphanumeric_code>" }
+    """
+    settings = get_settings()
+    app_secret = settings.meta_app_secret.strip()
+    if not app_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Meta App Secret is not configured.",
+        )
+
+    signed_request = await _extract_signed_request(request)
+    payload = _verify_meta_signed_request(signed_request, app_secret)
+    confirmation_code = _record_meta_callback_event(
+        db,
+        kind="data_deletion",
+        prefix="mj-del",
+        payload=payload,
+    )
+    frontend_base = settings.frontend_url.rstrip("/")
+    return {
+        "url": f"{frontend_base}/data-deletion?code={confirmation_code}",
+        "confirmation_code": confirmation_code,
     }

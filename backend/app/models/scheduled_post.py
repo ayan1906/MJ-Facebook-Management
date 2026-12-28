@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 import uuid
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -12,23 +12,33 @@ if TYPE_CHECKING:
     from app.models.user import User
     from app.models.workspace import Workspace
 
-SCHEDULED_POST_STATUSES = ("draft", "scheduled", "published", "failed", "cancelled")
+SCHEDULED_POST_STATUSES = (
+    "draft",
+    "scheduled",
+    "publishing",
+    "published",
+    "failed",
+    "needs_review",
+    "cancelled",
+)
 
 
 class ScheduledPost(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Workspace-scoped scheduled Facebook post record.
 
     Monthly creation quota is enforced atomically against UsageRecord('scheduled_posts').
+    Worker claims due posts atomically using FOR UPDATE SKIP LOCKED on PostgreSQL.
     """
 
     __tablename__ = "scheduled_posts"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('draft', 'scheduled', 'published', 'failed', 'cancelled')",
+            "status IN ('draft', 'scheduled', 'publishing', 'published', 'failed', 'needs_review', 'cancelled')",
             name="ck_scheduled_posts_status",
         ),
         Index("ix_scheduled_posts_ws_scheduled", "workspace_id", "scheduled_for"),
         Index("ix_scheduled_posts_ws_status", "workspace_id", "status"),
+        Index("ix_scheduled_posts_due_poll", "status", "scheduled_for", "next_retry_at"),
     )
 
     workspace_id: Mapped[uuid.UUID] = mapped_column(
@@ -64,6 +74,30 @@ class ScheduledPost(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     published_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True),
+        nullable=True,
+    )
+    meta_post_id: Mapped[Optional[str]] = mapped_column(
+        String(128),
+        index=True,
+        nullable=True,
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+    )
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+        nullable=True,
+    )
+    locked_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    locked_by: Mapped[Optional[str]] = mapped_column(
+        String(128),
         nullable=True,
     )
 

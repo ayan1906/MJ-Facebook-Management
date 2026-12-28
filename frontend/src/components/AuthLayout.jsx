@@ -106,6 +106,13 @@ export default function AuthLayout({ title, subtitle, children }) {
             Privacy policy
           </Link>
           <Link
+            to="/terms"
+            className="transition-colors hover:underline"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Terms
+          </Link>
+          <Link
             to="/data-deletion"
             className="transition-colors hover:underline"
             style={{ color: 'var(--text-secondary)' }}

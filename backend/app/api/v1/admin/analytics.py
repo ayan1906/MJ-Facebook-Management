@@ -1,12 +1,13 @@
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
+from app.models.billing import SubscriptionPlan, WorkspaceSubscription
 from app.models.reply_log import ReplyLog
-from app.models.subscription import Subscription
 from app.models.user import User
 from app.models.workspace import Workspace
 
@@ -86,13 +87,24 @@ def get_usage_reports(db: Session = Depends(get_db)) -> dict[str, Any]:
         .limit(20)
     ).all()
 
+    now = datetime.now(timezone.utc)
+    active_sub_join = (
+        (WorkspaceSubscription.workspace_id == Workspace.id)
+        & (WorkspaceSubscription.status == "active")
+        & or_(
+            WorkspaceSubscription.expires_at.is_(None),
+            WorkspaceSubscription.expires_at > now,
+        )
+    )
     by_plan = db.execute(
         select(
-            func.coalesce(Subscription.plan_name, "free").label("plan_name"),
+            func.coalesce(SubscriptionPlan.slug, "free").label("plan_slug"),
             func.count(Workspace.id).label("workspaces"),
         )
-        .outerjoin(Subscription, Subscription.workspace_id == Workspace.id)
-        .group_by(func.coalesce(Subscription.plan_name, "free"))
+        .select_from(Workspace)
+        .outerjoin(WorkspaceSubscription, active_sub_join)
+        .outerjoin(SubscriptionPlan, SubscriptionPlan.id == WorkspaceSubscription.plan_id)
+        .group_by(func.coalesce(SubscriptionPlan.slug, "free"))
     ).all()
 
     total_users = db.scalar(select(func.count(User.id))) or 0
@@ -103,5 +115,5 @@ def get_usage_reports(db: Session = Depends(get_db)) -> dict[str, Any]:
             {"workspace_id": str(r.id), "workspace": r.name, "total_replies": int(r.total_replies)}
             for r in by_workspace
         ],
-        "by_plan": [{"plan": r.plan_name, "workspaces": int(r.workspaces)} for r in by_plan],
+        "by_plan": [{"plan": r.plan_slug, "workspaces": int(r.workspaces)} for r in by_plan],
     }
