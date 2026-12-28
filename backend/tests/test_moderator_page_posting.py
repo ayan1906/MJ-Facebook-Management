@@ -518,7 +518,18 @@ def test_publish_media_upload_image_video_and_validation(mod_env, monkeypatch):
 
     uploads = []
 
-    def fake_upload(fb_page_id, _token, *, media_bytes, filename, content_type, media_kind, message="", title=None):
+    def fake_upload(
+        fb_page_id,
+        _token,
+        *,
+        media_bytes,
+        filename,
+        content_type,
+        media_kind,
+        message="",
+        title=None,
+        scheduled_publish_time=None,
+    ):
         uploads.append({
             "fb_page_id": fb_page_id,
             "size": len(media_bytes),
@@ -526,6 +537,7 @@ def test_publish_media_upload_image_video_and_validation(mod_env, monkeypatch):
             "content_type": content_type,
             "media_kind": media_kind,
             "message": message,
+            "scheduled_publish_time": scheduled_publish_time,
         })
         return {"meta_post_id": f"{fb_page_id}_up_{len(uploads)}", "raw_id": str(len(uploads))}
 
@@ -576,6 +588,58 @@ def test_publish_media_upload_image_video_and_validation(mod_env, monkeypatch):
     )
     assert r_vid.status_code == 201
     assert r_vid.json()["meta_post_id"] == "fb_upload_page_up_2"
-    assert len(uploads) == 2
+
+    # Native scheduled image upload rejects < 10 minutes ahead
+    too_soon = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+    r_soon = client.post(
+        "/api/v1/scheduled-posts/publish-media-now",
+        json={
+            "facebook_page_id": page_id,
+            "content": "Too soon",
+            "filename": "soon.jpg",
+            "content_type": "image/jpeg",
+            "media_base64": base64.b64encode(b"fake-jpg-bytes").decode("ascii"),
+            "scheduled_for": too_soon,
+            "status": "scheduled",
+        },
+        headers=owner["headers"],
+    )
+    assert r_soon.status_code == 400
+    assert "10 minutes" in r_soon.json()["detail"]
+
+    # Native scheduled image upload succeeds (>= 10 min ahead) and worker skips it
+    later_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+    r_sched = client.post(
+        "/api/v1/scheduled-posts/publish-media-now",
+        json={
+            "facebook_page_id": page_id,
+            "content": "Scheduled native photo",
+            "filename": "later.jpg",
+            "content_type": "image/jpeg",
+            "media_base64": base64.b64encode(b"fake-jpg-bytes").decode("ascii"),
+            "scheduled_for": later_dt.isoformat(),
+            "status": "scheduled",
+        },
+        headers=owner["headers"],
+    )
+    assert r_sched.status_code == 201
+    sched_body = r_sched.json()
+    assert sched_body["status"] == "scheduled"
+    assert sched_body["published_at"] is None
+    assert sched_body["meta_post_id"] == "fb_upload_page_up_3"
+    assert len(uploads) == 3
     assert uploads[0]["media_kind"] == "image"
+    assert uploads[0]["scheduled_publish_time"] is None
     assert uploads[1]["media_kind"] == "video"
+    assert uploads[1]["scheduled_publish_time"] is None
+    assert uploads[2]["media_kind"] == "image"
+    assert uploads[2]["scheduled_publish_time"] == int(later_dt.timestamp())
+
+    # Confirm scheduled_post_worker skips natively scheduled posts (meta_post_id already set)
+    from app.workers import scheduled_post_worker as worker
+    stats = worker.run_worker_cycle(
+        SessionLocal,
+        worker_id="skip-native",
+        now=later_dt + timedelta(minutes=5),
+    )
+    assert stats["claimed"] == 0

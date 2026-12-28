@@ -130,6 +130,8 @@ def claim_due_posts(
     ref_now = ensure_utc(now) if now is not None else datetime.now(timezone.utc)
     due_filter = and_(
         ScheduledPost.status == "scheduled",
+        # Skip posts already natively scheduled on Facebook so we never duplicate-publish them.
+        ScheduledPost.meta_post_id.is_(None),
         ScheduledPost.scheduled_for <= ref_now,
         or_(
             ScheduledPost.next_retry_at.is_(None),

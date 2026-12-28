@@ -865,11 +865,14 @@ def publish_facebook_page_media_upload(
     media_kind: str,
     message: str = "",
     title: str | None = None,
+    scheduled_publish_time: int | None = None,
 ) -> dict[str, Any]:
-    """Publish an uploaded image or video file directly to a Facebook Page via Graph API.
+    """Publish or natively schedule an uploaded image/video file on a Facebook Page.
 
     Uses `/{page_id}/photos` for images and `graph-video.facebook.com/.../{page_id}/videos`
-    for videos. Never logs tokens or binary media bytes.
+    for videos. When `scheduled_publish_time` (Unix seconds) is supplied, Meta stores
+    and publishes the media natively at that time (`published=false`).
+    Never logs tokens or binary media bytes.
     """
     cleaned_page_id = (fb_page_id or "").strip()
     if not cleaned_page_id:
@@ -905,6 +908,10 @@ def publish_facebook_page_media_upload(
         timeout_sec = 45.0
     else:
         raise MetaGraphError("Unsupported media type. Use image or video.", category="invalid_request")
+
+    if scheduled_publish_time is not None:
+        form_data["published"] = "false"
+        form_data["scheduled_publish_time"] = str(int(scheduled_publish_time))
 
     files = {"source": (safe_name, media_bytes, content_type)}
     try:

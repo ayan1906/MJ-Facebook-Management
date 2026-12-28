@@ -171,6 +171,8 @@ class PublishMediaNowRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=180)
     content_type: str = Field(min_length=3, max_length=80)
     media_base64: str = Field(min_length=1)
+    scheduled_for: Optional[datetime] = None
+    status: Optional[str] = Field(default="published", max_length=24)
 
 
 def _decode_and_validate_media_upload(
@@ -568,13 +570,43 @@ def publish_media_post_now(
     ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Publish an uploaded image or video file immediately to a connected Facebook Page."""
+    """Publish immediately OR natively schedule an uploaded image/video on Facebook."""
     cleaned_content = (payload.content or "").strip()
     media_bytes, safe_name, mime, media_kind = _decode_and_validate_media_upload(
         payload.filename,
         payload.content_type,
         payload.media_base64,
     )
+
+    now = datetime.now(timezone.utc)
+    requested_mode = (payload.status or "published").strip().lower()
+    if requested_mode not in ("published", "scheduled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Media upload status must be 'published' or 'scheduled'.",
+        )
+
+    scheduled_for_utc = now
+    scheduled_unix: Optional[int] = None
+    if requested_mode == "scheduled":
+        if payload.scheduled_for is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="scheduled_for is required when scheduling an uploaded image or video.",
+            )
+        scheduled_for_utc = _validate_scheduled_for_future(payload.scheduled_for)
+        delta_seconds = (scheduled_for_utc - now).total_seconds()
+        if delta_seconds < 600:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Facebook requires scheduled image/video uploads to be at least 10 minutes in the future (Asia/Dhaka timezone).",
+            )
+        if delta_seconds > 75 * 86400:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Scheduled image/video uploads must be within 75 days in the future.",
+            )
+        scheduled_unix = int(scheduled_for_utc.timestamp())
 
     page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
     if page is None:
@@ -598,12 +630,11 @@ def publish_media_post_now(
             detail=exc.to_payload(),
         ) from exc
 
-    now = datetime.now(timezone.utc)
     meta_post_id: Optional[str] = None
     hosted_media_url: Optional[str] = None
     error_message: Optional[str] = None
-    post_status = "published"
-    published_at: Optional[datetime] = now
+    post_status = requested_mode
+    published_at: Optional[datetime] = now if requested_mode == "published" else None
 
     try:
         result = publish_facebook_page_media_upload(
@@ -615,6 +646,7 @@ def publish_media_post_now(
             media_kind=media_kind,
             message=cleaned_content,
             title=(payload.title or "").strip() or None,
+            scheduled_publish_time=scheduled_unix,
         )
         meta_post_id = result.get("meta_post_id")
         hosted_media_url = (result.get("media_url") or "").strip()[:500] or None
@@ -633,7 +665,7 @@ def publish_media_post_now(
         title=(payload.title or "").strip() or None,
         content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
         media_url=hosted_media_url,
-        scheduled_for=now,
+        scheduled_for=scheduled_for_utc,
         status=post_status,
         error_message=error_message,
         published_at=published_at,
@@ -641,7 +673,7 @@ def publish_media_post_now(
     )
     db.add(post)
     db.flush()
-    if post_status == "published":
+    if post_status in ("published", "scheduled"):
         increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
     db.commit()
     db.refresh(post)
@@ -650,7 +682,7 @@ def publish_media_post_now(
     if post_status == "failed":
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=error_message or f"Failed to publish {media_kind} to Facebook.",
+            detail=error_message or f"Failed to upload {media_kind} to Facebook.",
         )
 
     out = _serialize_scheduled_post(post)

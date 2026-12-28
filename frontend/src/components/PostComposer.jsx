@@ -13,8 +13,10 @@ import {
   X,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import DatePicker from './DatePicker'
 import EmptyState from './EmptyState'
 import FilterDropdown from './FilterDropdown'
+import TimePicker from './TimePicker'
 import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
 import { extractLimitError } from '../services/billingApi'
@@ -55,8 +57,21 @@ function fileToBase64(file) {
   })
 }
 
+function todayLocalISO() {
+  const dt = new Date()
+  const y = dt.getFullYear()
+  const m = String(dt.getMonth() + 1).padStart(2, '0')
+  const d = String(dt.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
 function defaultScheduleDate() {
-  return new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+  const dt = new Date()
+  dt.setDate(dt.getDate() + 1)
+  const y = dt.getFullYear()
+  const m = String(dt.getMonth() + 1).padStart(2, '0')
+  const d = String(dt.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
 }
 
 function pageHasPostPermission(page) {
@@ -217,7 +232,22 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
   })
 
   const saveMutation = useMutation({
-    mutationFn: (payload) => scheduledPostsApi.create(payload),
+    mutationFn: async (payload) => {
+      if (payload.file) {
+        const media_base64 = await fileToBase64(payload.file)
+        return scheduledPostsApi.publishMediaNow({
+          facebook_page_id: payload.facebook_page_id,
+          title: payload.title,
+          content: payload.content,
+          filename: payload.file.name,
+          content_type: payload.file.type,
+          media_base64,
+          scheduled_for: payload.scheduled_for,
+          status: 'scheduled',
+        })
+      }
+      return scheduledPostsApi.create(payload)
+    },
     onSuccess: (res, vars) => {
       setError('')
       resetComposer()
@@ -225,7 +255,9 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
       setNotice(
         vars.status === 'draft'
           ? `Draft saved for ${res?.page_name || 'your Facebook Page'}.`
-          : `Post scheduled for ${scheduleDate} at ${scheduleTime}.`,
+          : vars.file
+            ? `Scheduled directly on ${res?.page_name || 'Facebook Page'} for ${scheduleDate} at ${scheduleTime}.`
+            : `Post scheduled for ${scheduleDate} at ${scheduleTime}.`,
       )
       if (onSuccess) onSuccess(res, vars.status)
     },
@@ -272,12 +304,28 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
       return
     }
 
-    if (mediaFile) {
-      setError('Direct image/video file upload works with Publish Now. For scheduled posts or drafts, remove the file and use a Public Image URL or Link URL.')
+    if (kind === 'draft' && mediaFile) {
+      setError('Uploaded image/video files support Publish Now and Schedule Post. Use a Public Image URL or Link URL for drafts.')
       return
     }
 
     const isoTarget = new Date(`${scheduleDate}T${scheduleTime}:00`).toISOString()
+    if (kind === 'schedule' && mediaFile) {
+      if (missingPostPermission) {
+        setError('This Facebook Page is missing pages_manage_posts permission. Reconnect it to schedule uploaded media.')
+        return
+      }
+      saveMutation.mutate({
+        facebook_page_id: selectedPage.id,
+        title: title.trim() || null,
+        content: caption.trim(),
+        file: mediaFile,
+        scheduled_for: isoTarget,
+        status: 'scheduled',
+      })
+      return
+    }
+
     saveMutation.mutate({
       facebook_page_id: selectedPage.id,
       title: title.trim() || null,
@@ -423,7 +471,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
             <div className="space-y-2">
               <label className="flex items-center gap-1.5 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                Upload Image or Video (optional · Publish Now)
+                Upload Image or Video (optional)
               </label>
               <input
                 ref={fileInputRef}
@@ -530,24 +578,23 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
                 <label htmlFor="composer-sched-date" className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                   Schedule Date
                 </label>
-                <input
+                <DatePicker
                   id="composer-sched-date"
-                  type="date"
                   value={scheduleDate}
-                  onChange={(e) => setScheduleDate(e.target.value)}
-                  className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+                  onChange={setScheduleDate}
+                  minDate={todayLocalISO()}
+                  disabled={busy || isViewer}
                 />
               </div>
               <div>
                 <label htmlFor="composer-sched-time" className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                   Schedule Time
                 </label>
-                <input
+                <TimePicker
                   id="composer-sched-time"
-                  type="time"
                   value={scheduleTime}
-                  onChange={(e) => setScheduleTime(e.target.value)}
-                  className="mj-input w-full rounded-lg px-3 py-2 text-xs"
+                  onChange={setScheduleTime}
+                  disabled={busy || isViewer}
                 />
               </div>
             </div>
@@ -648,8 +695,8 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
               )}
             </div>
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Direct image/video file uploads publish immediately via <strong>Publish Now</strong>.
-              For scheduled posts or drafts, use a Public Image URL or Link URL.
+              Uploaded images and videos work with both <strong>Publish Now</strong> and{' '}
+              <strong>Schedule Post</strong> (scheduled natively on Facebook, at least 10 minutes ahead).
             </p>
           </section>
         </div>
