@@ -22,3 +22,15 @@ export const scheduledPostsApi = {
   remove: (postId) =>
     apiClient.delete(`/api/v1/scheduled-posts/${postId}`).then((r) => r.data),
 }
+
+export function formatPostStatusLabel(status) {
+  const value = String(status || '').trim().toLowerCase()
+  if (value === 'published' || value === 'posted' || value === 'uploaded') return 'Uploaded'
+  if (value === 'scheduled' || value === 'pending') return 'Scheduled'
+  if (value === 'publishing') return 'Uploading'
+  if (value === 'draft') return 'Draft'
+  if (value === 'failed') return 'Failed'
+  if (value === 'needs_review') return 'Needs Review'
+  if (value === 'cancelled') return 'Cancelled'
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : 'Scheduled'
+}

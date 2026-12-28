@@ -23,7 +23,7 @@ import Tabs from '../components/Tabs'
 import { TableSkeleton } from '../components/TableSkeleton'
 import { useAuth } from '../hooks/useAuth'
 import { pagesApi } from '../services/pagesApi'
-import { scheduledPostsApi } from '../services/scheduledPostsApi'
+import { formatPostStatusLabel, scheduledPostsApi } from '../services/scheduledPostsApi'
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const IMAGE_EXT_RE = /\.(jpg|jpeg|png|gif|webp|bmp)(\?|#|$)/i
@@ -283,7 +283,7 @@ export default function ContentCalendarPage() {
     <div className="space-y-5">
       <PageHeader
         title="Content Calendar"
-        subtitle="Real-time schedule of published, queued, draft, and failed Facebook Page posts."
+        subtitle="Real-time schedule of uploaded, scheduled, draft, and failed Facebook Page posts."
         action={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -406,7 +406,7 @@ export default function ContentCalendarPage() {
             ariaLabel="Filter calendar by status"
             options={[
               { value: 'all', label: 'All Statuses' },
-              { value: 'published', label: 'Published' },
+              { value: 'published', label: 'Uploaded' },
               { value: 'scheduled', label: 'Scheduled' },
               { value: 'draft', label: 'Draft' },
               { value: 'failed', label: 'Failed' },
@@ -489,7 +489,7 @@ export default function ContentCalendarPage() {
                       >
                         <p className="truncate font-medium">{post.displayTitle}</p>
                         <p className="truncate text-[10px] opacity-80">
-                          {formatTimeOnly(post.eventIso)} · {post.status}
+                          {formatTimeOnly(post.eventIso)} · {formatPostStatusLabel(post.status)}
                         </p>
                       </button>
                     ))}
@@ -524,7 +524,7 @@ export default function ContentCalendarPage() {
                     >
                       <p className="line-clamp-2 font-medium">{post.displayTitle}</p>
                       <p className="mt-1 text-[10px] opacity-80">
-                        {formatTimeOnly(post.eventIso)} · {post.status}
+                        {formatTimeOnly(post.eventIso)} · {formatPostStatusLabel(post.status)}
                       </p>
                     </button>
                   ))
@@ -540,7 +540,7 @@ export default function ContentCalendarPage() {
           </p>
           {(postsByDate.get(toIsoDate(cursorDate)) || []).length === 0 ? (
             <p className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              No posts scheduled or published on this day.
+              No posts scheduled or uploaded on this day.
             </p>
           ) : (
             (postsByDate.get(toIsoDate(cursorDate)) || []).map((post) => (
@@ -562,7 +562,7 @@ export default function ContentCalendarPage() {
                   <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                     {formatTimeOnly(post.eventIso)}
                   </span>
-                  <StatusBadge status={statusBadgeType(post.status)} label={post.status} />
+                  <StatusBadge status={statusBadgeType(post.status)} label={formatPostStatusLabel(post.status)} />
                 </div>
               </button>
             ))
@@ -621,7 +621,7 @@ export default function ContentCalendarPage() {
             </p>
 
             <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge status={statusBadgeType(selectedPost.status)} label={selectedPost.status} />
+              <StatusBadge status={statusBadgeType(selectedPost.status)} label={formatPostStatusLabel(selectedPost.status)} />
               {selectedPost.meta_post_id && (
                 <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   ID: {selectedPost.meta_post_id}

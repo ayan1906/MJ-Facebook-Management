@@ -16,7 +16,7 @@ import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
 import { billingApi, extractLimitError } from '../services/billingApi'
 import { pagesApi } from '../services/pagesApi'
-import { scheduledPostsApi } from '../services/scheduledPostsApi'
+import { formatPostStatusLabel, scheduledPostsApi } from '../services/scheduledPostsApi'
 
 function formatApiError(err, fallback) {
   const detail = err?.response?.data?.detail
@@ -245,10 +245,10 @@ export default function ScheduledPostsPage() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Scheduled &amp; Published Posts
+              Scheduled &amp; Uploaded Posts
             </h2>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              Manage your upcoming queue, drafts, and published records.
+              Manage your upcoming queue, drafts, and uploaded records.
             </p>
           </div>
         </div>
@@ -322,7 +322,7 @@ export default function ScheduledPostsPage() {
               { value: 'all', label: 'All Statuses' },
               { value: 'scheduled', label: 'Scheduled' },
               { value: 'draft', label: 'Draft' },
-              { value: 'published', label: 'Published' },
+              { value: 'published', label: 'Uploaded' },
               { value: 'failed', label: 'Failed' },
             ]}
           />
@@ -376,7 +376,10 @@ export default function ScheduledPostsPage() {
                 key: 'status',
                 label: 'Status',
                 render: (row) => (
-                  <StatusBadge status={postBadgeType(row.status)} label={row.status || 'scheduled'} />
+                  <StatusBadge
+                    status={postBadgeType(row.status)}
+                    label={formatPostStatusLabel(row.status || 'scheduled')}
+                  />
                 ),
               },
               {
@@ -539,8 +542,12 @@ export default function ScheduledPostsPage() {
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
-        title="Delete Scheduled Post?"
-        description={`Delete "${deleteTarget?.title || 'this scheduled post'}" from your queue?`}
+        title="Delete Post?"
+        description={
+          deleteTarget?.meta_post_id
+            ? `This will delete "${deleteTarget?.title || 'this post'}" from both MJ Management and your Facebook Page.`
+            : `Delete "${deleteTarget?.title || 'this scheduled post'}" from your queue?`
+        }
         confirmLabel="Delete Post"
         onConfirm={() => {
           if (deleteTarget?.id) deleteMutation.mutate(deleteTarget.id)

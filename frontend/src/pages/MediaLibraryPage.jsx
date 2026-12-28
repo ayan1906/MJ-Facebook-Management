@@ -4,9 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ExternalLink,
   FileText,
-  Film,
   Grid,
-  Image,
   Link2,
   List,
   Plus,
@@ -24,39 +22,7 @@ import StatusBadge from '../components/StatusBadge'
 import { TableSkeleton } from '../components/TableSkeleton'
 import { useAuth } from '../hooks/useAuth'
 import { pagesApi } from '../services/pagesApi'
-import { scheduledPostsApi } from '../services/scheduledPostsApi'
-
-const IMAGE_EXT_RE = /\.(jpg|jpeg|png|gif|webp|bmp)(\?|#|$)/i
-const VIDEO_EXT_RE = /\.(mp4|mov|webm|avi|mpeg)(\?|#|$)/i
-const FB_CDN_RE = /fbcdn\.net|scontent/i
-
-function classifyPostMedia(post) {
-  const url = String(post?.media_url || '').trim()
-  const content = String(post?.content || '')
-  if (!url) return 'post'
-  if (VIDEO_EXT_RE.test(url) || content.startsWith('(Video post:')) return 'video'
-  if (
-    IMAGE_EXT_RE.test(url) ||
-    FB_CDN_RE.test(url) ||
-    /[?&](format|fm|ext)=(jpg|jpeg|png|gif|webp|bmp)\b/i.test(url)
-  ) {
-    return 'image'
-  }
-  if (content.startsWith('(Image post:')) return 'image'
-  if (/facebook\.com\//i.test(url)) return 'post'
-  return 'link'
-}
-
-function isDirectMediaPreviewable(url, type) {
-  if (!url) return false
-  if (type === 'image') {
-    return IMAGE_EXT_RE.test(url) || FB_CDN_RE.test(url) || /[?&](format|fm|ext)=(jpg|jpeg|png|gif|webp|bmp)\b/i.test(url)
-  }
-  if (type === 'video') {
-    return VIDEO_EXT_RE.test(url)
-  }
-  return false
-}
+import { formatPostStatusLabel, scheduledPostsApi } from '../services/scheduledPostsApi'
 
 function formatDateTime(iso) {
   if (!iso) return '—'
@@ -88,11 +54,9 @@ function getFacebookPostUrl(post) {
   return null
 }
 
-function TypeIcon({ type, className = 'h-5 w-5' }) {
-  if (type === 'video') return <Film className={className} aria-hidden="true" />
-  if (type === 'image') return <Image className={className} aria-hidden="true" />
-  if (type === 'link') return <Link2 className={className} aria-hidden="true" />
-  return <FileText className={className} aria-hidden="true" />
+function formatFbLinkLabel(url) {
+  if (!url) return ''
+  return url.replace(/^https?:\/\/(www\.)?/i, '')
 }
 
 export default function MediaLibraryPage() {
@@ -101,7 +65,6 @@ export default function MediaLibraryPage() {
 
   const [viewMode, setViewMode] = useState('grid')
   const [search, setSearch] = useState('')
-  const [typeFilter, setTypeFilter] = useState('all')
   const [statusFilter, setStatusFilter] = useState('all')
   const [pageFilter, setPageFilter] = useState('all')
   const [previewItem, setPreviewItem] = useState(null)
@@ -148,15 +111,12 @@ export default function MediaLibraryPage() {
   const items = useMemo(() => {
     const raw = postsQuery.data?.items || []
     return raw.map((post) => {
-      const type = classifyPostMedia(post)
+      const caption = String(post.content || '').trim()
       return {
         ...post,
-        type,
-        displayTitle:
-          post.title ||
-          String(post.content || '').slice(0, 60) ||
-          (type === 'video' ? 'Video post' : type === 'image' ? 'Image post' : 'Facebook post'),
-        timestamp: post.published_at || post.created_at || post.scheduled_for,
+        caption,
+        displayTitle: post.title || caption.slice(0, 60) || 'Facebook post',
+        timestamp: post.published_at || post.scheduled_for || post.created_at,
         fbUrl: getFacebookPostUrl(post),
       }
     })
@@ -165,16 +125,16 @@ export default function MediaLibraryPage() {
   const filtered = useMemo(
     () =>
       items.filter((item) => {
-        if (typeFilter !== 'all' && item.type !== typeFilter) return false
         const q = search.trim().toLowerCase()
         if (!q) return true
         return (
           item.displayTitle.toLowerCase().includes(q) ||
-          String(item.content || '').toLowerCase().includes(q) ||
-          String(item.page_name || '').toLowerCase().includes(q)
+          item.caption.toLowerCase().includes(q) ||
+          String(item.page_name || '').toLowerCase().includes(q) ||
+          String(item.fbUrl || '').toLowerCase().includes(q)
         )
       }),
-    [items, search, typeFilter],
+    [items, search],
   )
 
   const connectedPages = pagesQuery.data?.items || []
@@ -183,7 +143,7 @@ export default function MediaLibraryPage() {
     <div className="space-y-5">
       <PageHeader
         title="Media Library"
-        subtitle="Real-time library of every post, image, video, and link published or scheduled from MJ."
+        subtitle="Real-time record of every post caption, status, and direct Facebook link from MJ."
         action={
           <div className="flex items-center gap-2">
             <button
@@ -223,7 +183,7 @@ export default function MediaLibraryPage() {
         <SearchInput
           value={search}
           onChange={setSearch}
-          placeholder="Search posts, captions, or pages..."
+          placeholder="Search captions, pages, or Facebook links..."
           className="min-w-[200px] flex-1"
         />
         <FilterDropdown
@@ -236,24 +196,12 @@ export default function MediaLibraryPage() {
           ]}
         />
         <FilterDropdown
-          value={typeFilter}
-          onChange={setTypeFilter}
-          ariaLabel="Filter by media type"
-          options={[
-            { value: 'all', label: 'All Types' },
-            { value: 'image', label: 'Images' },
-            { value: 'video', label: 'Videos' },
-            { value: 'link', label: 'Links' },
-            { value: 'post', label: 'Text Posts' },
-          ]}
-        />
-        <FilterDropdown
           value={statusFilter}
           onChange={setStatusFilter}
           ariaLabel="Filter by status"
           options={[
             { value: 'all', label: 'All Statuses' },
-            { value: 'published', label: 'Published' },
+            { value: 'published', label: 'Uploaded' },
             { value: 'scheduled', label: 'Scheduled' },
             { value: 'draft', label: 'Draft' },
             { value: 'failed', label: 'Failed' },
@@ -306,11 +254,11 @@ export default function MediaLibraryPage() {
         </div>
       ) : filtered.length === 0 ? (
         <EmptyState
-          icon={Image}
-          title={items.length === 0 ? 'No media saved yet' : 'No matching items'}
+          icon={FileText}
+          title={items.length === 0 ? 'No posts saved yet' : 'No matching items'}
           description={
             items.length === 0
-              ? 'Posts, images, videos, and links you publish or schedule from Create Post will appear here automatically.'
+              ? 'Posts you upload or schedule from Create Post will appear here automatically with their captions and Facebook links.'
               : 'Try adjusting your search or filter selections.'
           }
           action={
@@ -326,79 +274,127 @@ export default function MediaLibraryPage() {
         />
       ) : viewMode === 'grid' ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map((item) => {
-            const canPreview = isDirectMediaPreviewable(item.media_url, item.type)
-            return (
-              <div key={item.id} className="mj-surface flex flex-col overflow-hidden rounded-xl">
+          {filtered.map((item) => (
+            <div key={item.id} className="mj-surface flex flex-col justify-between gap-3 rounded-xl p-4">
+              <div className="space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <StatusBadge
+                      status={statusBadgeType(item.status)}
+                      label={formatPostStatusLabel(item.status)}
+                    />
+                    <p className="mt-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {item.page_name || 'Facebook Page'} · {formatDateTime(item.timestamp)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(item)}
+                    aria-label={`Delete ${item.displayTitle}`}
+                    className="shrink-0 rounded p-1 cursor-pointer hover:opacity-75"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={() => setPreviewItem(item)}
-                  className="flex h-44 w-full items-center justify-center overflow-hidden border-b cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--bg-subtle)',
-                    borderColor: 'var(--border-subtle)',
-                  }}
+                  className="block w-full cursor-pointer text-left"
                 >
-                  {canPreview && item.type === 'image' ? (
-                    <img
-                      src={item.media_url}
-                      alt={item.displayTitle}
-                      className="h-full w-full object-cover"
-                      loading="lazy"
-                    />
-                  ) : (
-                    <div className="flex flex-col items-center gap-2 px-4 text-center" style={{ color: 'var(--text-muted)' }}>
-                      <TypeIcon type={item.type} className="h-7 w-7" />
-                      <span className="line-clamp-2 text-[11px]">{item.content}</span>
-                    </div>
+                  {item.title && (
+                    <p className="mb-1 truncate text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      {item.title}
+                    </p>
                   )}
+                  <p
+                    className="line-clamp-4 whitespace-pre-wrap text-xs leading-relaxed"
+                    style={{ color: item.title ? 'var(--text-secondary)' : 'var(--text-primary)' }}
+                  >
+                    {item.caption || 'No caption'}
+                  </p>
                 </button>
-                <div className="flex flex-1 flex-col justify-between gap-2.5 p-3.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                        {item.displayTitle}
-                      </p>
-                      <p className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        {item.page_name || 'Facebook Page'} · {formatDateTime(item.timestamp)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTarget(item)}
-                      aria-label={`Delete ${item.displayTitle}`}
-                      className="shrink-0 rounded p-1 cursor-pointer hover:opacity-75"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <StatusBadge status={statusBadgeType(item.status)} label={item.status} />
-                    <span
-                      className="text-[11px] capitalize"
-                      style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
-                    >
-                      {item.type}
-                    </span>
-                  </div>
-                </div>
               </div>
-            )
-          })}
+
+              <div
+                className="flex items-center justify-between gap-2 border-t pt-2.5"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {item.fbUrl ? (
+                  <a
+                    href={item.fbUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-w-0 items-center gap-1.5 text-[11px] font-medium underline-offset-2 hover:underline"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{formatFbLinkLabel(item.fbUrl)}</span>
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  </a>
+                ) : (
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {item.status === 'scheduled' ? 'Link available once uploaded' : 'No Facebook link'}
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
         </div>
       ) : (
         <DataTable
           rows={filtered}
           onRowClick={setPreviewItem}
           columns={[
-            { key: 'displayTitle', label: 'Post / Media', className: 'font-medium' },
+            {
+              key: 'caption',
+              label: 'Caption',
+              render: (row) => (
+                <div className="max-w-md space-y-0.5">
+                  {row.title && (
+                    <p className="truncate text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      {row.title}
+                    </p>
+                  )}
+                  <p className="line-clamp-2 text-xs" style={{ color: row.title ? 'var(--text-secondary)' : 'var(--text-primary)' }}>
+                    {row.caption || '—'}
+                  </p>
+                </div>
+              ),
+            },
+            {
+              key: 'fbUrl',
+              label: 'Facebook Link',
+              render: (row) =>
+                row.fbUrl ? (
+                  <a
+                    href={row.fbUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex max-w-[240px] items-center gap-1 text-[11px] font-medium underline-offset-2 hover:underline"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <span className="truncate">{formatFbLinkLabel(row.fbUrl)}</span>
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  </a>
+                ) : (
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    —
+                  </span>
+                ),
+            },
             { key: 'page_name', label: 'Page', render: (row) => row.page_name || '—' },
-            { key: 'type', label: 'Type', className: 'capitalize' },
             {
               key: 'status',
               label: 'Status',
-              render: (row) => <StatusBadge status={statusBadgeType(row.status)} label={row.status} />,
+              render: (row) => (
+                <StatusBadge
+                  status={statusBadgeType(row.status)}
+                  label={formatPostStatusLabel(row.status)}
+                />
+              ),
             },
             {
               key: 'timestamp',
@@ -429,7 +425,7 @@ export default function MediaLibraryPage() {
       <Modal
         open={Boolean(previewItem)}
         onClose={() => setPreviewItem(null)}
-        title={previewItem?.displayTitle || 'Media Preview'}
+        title={previewItem?.displayTitle || 'Post Details'}
         subtitle={
           previewItem
             ? `${previewItem.page_name || 'Facebook Page'} · ${formatDateTime(previewItem.timestamp)}`
@@ -438,51 +434,55 @@ export default function MediaLibraryPage() {
       >
         {previewItem && (
           <div className="space-y-4">
-            <div
-              className="flex min-h-[160px] max-h-72 items-center justify-center overflow-hidden rounded-xl border"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                borderColor: 'var(--border-subtle)',
-              }}
-            >
-              {isDirectMediaPreviewable(previewItem.media_url, previewItem.type) &&
-              previewItem.type === 'image' ? (
-                <img
-                  src={previewItem.media_url}
-                  alt={previewItem.displayTitle}
-                  className="max-h-72 w-full object-contain"
-                />
-              ) : isDirectMediaPreviewable(previewItem.media_url, previewItem.type) &&
-                previewItem.type === 'video' ? (
-                <video src={previewItem.media_url} controls className="max-h-72 w-full" />
-              ) : (
-                <div className="flex flex-col items-center gap-2 p-6 text-center" style={{ color: 'var(--text-muted)' }}>
-                  <TypeIcon type={previewItem.type} className="h-8 w-8" />
-                  <span className="text-xs capitalize">{previewItem.type}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2 text-xs">
+            <div className="space-y-2.5 text-xs">
               <p className="whitespace-pre-wrap leading-relaxed" style={{ color: 'var(--text-primary)' }}>
-                {previewItem.content}
+                {previewItem.caption || 'No caption'}
               </p>
+
+              {previewItem.fbUrl && (
+                <a
+                  href={previewItem.fbUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center gap-2 rounded-lg border px-3 py-2 text-[11px] font-medium hover:opacity-85"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate font-mono">{previewItem.fbUrl}</span>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                </a>
+              )}
+
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <StatusBadge status={statusBadgeType(previewItem.status)} label={previewItem.status} />
+                <StatusBadge
+                  status={statusBadgeType(previewItem.status)}
+                  label={formatPostStatusLabel(previewItem.status)}
+                />
                 {previewItem.meta_post_id && (
                   <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
                     ID: {previewItem.meta_post_id}
                   </span>
                 )}
               </div>
+
               {previewItem.error_message && (
-                <p className="rounded-lg px-3 py-2 text-[11px]" style={{ backgroundColor: 'var(--bg-offwhite)', color: 'var(--text-on-offwhite)' }}>
+                <p
+                  className="rounded-lg px-3 py-2 text-[11px]"
+                  style={{ backgroundColor: 'var(--bg-offwhite)', color: 'var(--text-on-offwhite)' }}
+                >
                   {previewItem.error_message}
                 </p>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div
+              className="flex flex-wrap items-center justify-end gap-2 border-t pt-3"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
               {previewItem.fbUrl && (
                 <a
                   href={previewItem.fbUrl}
@@ -500,7 +500,7 @@ export default function MediaLibraryPage() {
                 className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Delete Record
+                Delete
               </button>
             </div>
           </div>
@@ -509,10 +509,14 @@ export default function MediaLibraryPage() {
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}
-        title="Delete post record?"
-        description="This removes the item from your Media Library and Scheduled Posts list. Already published posts remain on Facebook."
+        title="Delete post?"
+        description={
+          deleteTarget?.meta_post_id
+            ? 'This will remove the post from both MJ Management and your Facebook Page.'
+            : 'This removes the item from your Media Library and Scheduled Posts list.'
+        }
         confirmLabel={deleteMutation.isPending ? 'Deleting...' : 'Delete'}
-        onCancel={() => setDeleteTarget(null)}
+        onClose={() => setDeleteTarget(null)}
         onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
       />
     </div>
