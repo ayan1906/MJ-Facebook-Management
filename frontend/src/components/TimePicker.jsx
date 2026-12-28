@@ -4,6 +4,7 @@ import { Clock } from 'lucide-react'
 import { EASE_SMOOTH } from '../utils/motion'
 
 const HOURS_12 = Array.from({ length: 12 }, (_, i) => i + 1)
+const MINUTES_60 = Array.from({ length: 60 }, (_, i) => i)
 const PRESETS = [
   { label: '9:00 AM', value: '09:00' },
   { label: '12:00 PM', value: '12:00' },
@@ -34,6 +35,11 @@ function formatDisplayTime(value) {
   return `${String(hour12).padStart(2, '0')}:${String(minute).padStart(2, '0')} ${period}`
 }
 
+function getNowTime24() {
+  const now = new Date()
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+}
+
 export default function TimePicker({
   id,
   value,
@@ -42,16 +48,10 @@ export default function TimePicker({
   className = '',
 }) {
   const wrapperRef = useRef(null)
+  const hourListRef = useRef(null)
+  const minListRef = useRef(null)
   const [open, setOpen] = useState(false)
   const { hour12, minute, period } = useMemo(() => parseTime24(value), [value])
-
-  const minuteOptions = useMemo(() => {
-    const base = Array.from({ length: 12 }, (_, i) => i * 5)
-    if (!base.includes(minute)) {
-      return [...base, minute].sort((a, b) => a - b)
-    }
-    return base
-  }, [minute])
 
   useEffect(() => {
     if (!open) return undefined
@@ -71,8 +71,26 @@ export default function TimePicker({
     }
   }, [open])
 
+  // Auto-scroll Hour and Minute columns to the active selection when opened.
+  useEffect(() => {
+    if (!open) return
+    const activeHourBtn = hourListRef.current?.querySelector('[data-active="true"]')
+    const activeMinBtn = minListRef.current?.querySelector('[data-active="true"]')
+    if (activeHourBtn && hourListRef.current) {
+      hourListRef.current.scrollTop = Math.max(0, activeHourBtn.offsetTop - 64)
+    }
+    if (activeMinBtn && minListRef.current) {
+      minListRef.current.scrollTop = Math.max(0, activeMinBtn.offsetTop - 64)
+    }
+  }, [open])
+
   function update(nextHour, nextMin, nextPeriod) {
     onChange(toTime24(nextHour, nextMin, nextPeriod))
+  }
+
+  function handleSetNow() {
+    onChange(getNowTime24())
+    setOpen(false)
   }
 
   return (
@@ -115,11 +133,12 @@ export default function TimePicker({
               <span>Period</span>
             </div>
 
-            {/* 3-column selector */}
+            {/* 3-column selector (all minutes 00-59) */}
             <div className="grid grid-cols-3 gap-1.5">
               {/* Hours */}
               <div
-                className="max-h-48 space-y-0.5 overflow-y-auto rounded-lg border p-1"
+                ref={hourListRef}
+                className="mj-thin-scroll relative max-h-48 space-y-0.5 overflow-y-auto rounded-lg border p-1"
                 style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-subtle)' }}
               >
                 {HOURS_12.map((h) => {
@@ -128,6 +147,7 @@ export default function TimePicker({
                     <button
                       key={h}
                       type="button"
+                      data-active={active ? 'true' : undefined}
                       onClick={() => update(h, minute, period)}
                       className="flex h-8 w-full cursor-pointer items-center justify-center rounded-md text-xs tabular-nums transition-colors"
                       style={
@@ -146,17 +166,19 @@ export default function TimePicker({
                 })}
               </div>
 
-              {/* Minutes */}
+              {/* Minutes 00 - 59 */}
               <div
-                className="max-h-48 space-y-0.5 overflow-y-auto rounded-lg border p-1"
+                ref={minListRef}
+                className="mj-thin-scroll relative max-h-48 space-y-0.5 overflow-y-auto rounded-lg border p-1"
                 style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-subtle)' }}
               >
-                {minuteOptions.map((m) => {
+                {MINUTES_60.map((m) => {
                   const active = m === minute
                   return (
                     <button
                       key={m}
                       type="button"
+                      data-active={active ? 'true' : undefined}
                       onClick={() => update(hour12, m, period)}
                       className="flex h-8 w-full cursor-pointer items-center justify-center rounded-md text-xs tabular-nums transition-colors"
                       style={
@@ -241,7 +263,17 @@ export default function TimePicker({
               })}
             </div>
 
-            <div className="mt-2 flex justify-end">
+            <div
+              className="mt-2.5 flex items-center justify-between gap-2 border-t pt-2.5"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <button
+                type="button"
+                onClick={handleSetNow}
+                className="mj-btn-secondary cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium"
+              >
+                Now
+              </button>
               <button
                 type="button"
                 onClick={() => setOpen(false)}
