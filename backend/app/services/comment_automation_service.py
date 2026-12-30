@@ -1168,12 +1168,28 @@ def sync_comments_for_page(
         )
     except MetaGraphError as exc:
         logger.warning(
-            "comment_sync_fetch_failed page=%s category=%s code=%s",
+            "comment_sync_fetch_failed page=%s category=%s code=%s subcode=%s",
             page.fb_page_id,
             exc.category,
             exc.code,
+            exc.subcode,
         )
+        if exc.category == "app_access_blocked":
+            page.connection_status = "temporarily_unavailable"
+            page.last_health_check_status = "app_access_blocked"
+            page.last_error = (
+                "Meta blocked API access for this app or developer account "
+                "(code 200 / subcode 5258005). Sync paused automatically until resolved."
+            )
+            db.commit()
+        elif exc.category == "needs_reauth":
+            page.connection_status = "needs_reauthorization"
+            page.token_is_valid = False
+            page.last_health_check_status = "needs_reauth"
+            page.last_error = "Facebook authorization expired or was revoked. Sync paused until reconnected."
+            db.commit()
         summary["error"] = str(exc)
+        summary["error_category"] = exc.category
         return summary
 
     summary["fetched"] = len(events)
@@ -1217,46 +1233,63 @@ def sync_comments_for_page(
     return summary
 
 
+_comment_sync_lock = None
+
+
+def _get_comment_sync_lock():
+    import threading
+    global _comment_sync_lock
+    if _comment_sync_lock is None:
+        _comment_sync_lock = threading.Lock()
+    return _comment_sync_lock
+
+
 def run_periodic_comment_sync() -> int:
     """Poll connected Pages for real new Facebook comments when webhooks are unavailable."""
     settings = get_settings()
     if not settings.is_meta_oauth_configured or SessionLocal is None:
         return 0
+    lock = _get_comment_sync_lock()
+    if not lock.acquire(blocking=False):
+        return 0
 
     total_new = 0
-    with SessionLocal() as db:
-        pages = db.scalars(
-            select(FacebookPage).where(
-                FacebookPage.is_connected.is_(True),
-                FacebookPage.connection_status == "connected",
-                FacebookPage.token_is_valid.is_not(False),
-                FacebookPage.encrypted_page_access_token.is_not(None),
-            )
-        ).all()
-
-        for page in pages:
-            try:
-                res = sync_comments_for_page(
-                    db,
-                    page,
-                    post_limit=settings.meta_comment_sync_post_limit,
-                    comment_limit=settings.meta_comment_sync_comment_limit,
+    try:
+        with SessionLocal() as db:
+            pages = db.scalars(
+                select(FacebookPage).where(
+                    FacebookPage.is_connected.is_(True),
+                    FacebookPage.connection_status == "connected",
+                    FacebookPage.token_is_valid.is_not(False),
+                    FacebookPage.encrypted_page_access_token.is_not(None),
                 )
-                total_new += int(res.get("new_comments") or 0)
-            except Exception:
-                logger.exception("Unexpected error during comment sync for page %s", page.id)
+            ).all()
+
+            for page in pages:
+                try:
+                    res = sync_comments_for_page(
+                        db,
+                        page,
+                        post_limit=settings.meta_comment_sync_post_limit,
+                        comment_limit=settings.meta_comment_sync_comment_limit,
+                    )
+                    total_new += int(res.get("new_comments") or 0)
+                except Exception:
+                    logger.exception("Unexpected error during comment sync for page %s", page.id)
+    finally:
+        lock.release()
 
     return total_new
 
 
 async def comment_sync_monitor_loop(stop_event) -> None:
-    """Lightweight asyncio loop syncing real Facebook comments periodically."""
+    """Lightweight asyncio loop syncing real Facebook comments periodically (staggered)."""
     import asyncio
 
-    interval = max(10, get_settings().meta_comment_sync_interval_seconds)
-    # Short startup delay so server binds port cleanly before first outbound Graph call
+    interval = max(30, get_settings().meta_comment_sync_interval_seconds)
+    # Stagger startup away from Messenger sync so Cloud IP never bursts Meta on restart
     try:
-        await asyncio.wait_for(stop_event.wait(), timeout=10)
+        await asyncio.wait_for(stop_event.wait(), timeout=45)
     except asyncio.TimeoutError:
         pass
 

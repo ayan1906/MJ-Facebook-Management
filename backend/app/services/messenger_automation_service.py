@@ -1237,12 +1237,28 @@ def sync_messenger_for_page(
         )
     except MetaGraphError as exc:
         logger.warning(
-            "messenger_sync_fetch_failed page=%s category=%s code=%s",
+            "messenger_sync_fetch_failed page=%s category=%s code=%s subcode=%s",
             page.fb_page_id,
             exc.category,
             exc.code,
+            exc.subcode,
         )
+        if exc.category == "app_access_blocked":
+            page.connection_status = "temporarily_unavailable"
+            page.last_health_check_status = "app_access_blocked"
+            page.last_error = (
+                "Meta blocked API access for this app or developer account "
+                "(code 200 / subcode 5258005). Sync paused automatically until resolved."
+            )
+            db.commit()
+        elif exc.category == "needs_reauth":
+            page.connection_status = "needs_reauthorization"
+            page.token_is_valid = False
+            page.last_health_check_status = "needs_reauth"
+            page.last_error = "Facebook authorization expired or was revoked. Sync paused until reconnected."
+            db.commit()
         summary["error"] = str(exc)
+        summary["error_category"] = exc.category
         return summary
 
     summary["conversations_checked"] = len(threads)
@@ -1438,12 +1454,13 @@ def run_periodic_messenger_sync() -> int:
 
 
 async def messenger_sync_monitor_loop(stop_event) -> None:
-    """Lightweight asyncio loop syncing real Messenger messages periodically."""
+    """Lightweight asyncio loop syncing real Messenger messages periodically (staggered)."""
     import asyncio
 
-    interval = max(5, get_settings().meta_messenger_sync_interval_seconds)
+    interval = max(30, get_settings().meta_messenger_sync_interval_seconds)
+    # Stagger away from comment sync (45s vs 120s) so both loops never burst Meta together
     try:
-        await asyncio.wait_for(stop_event.wait(), timeout=5)
+        await asyncio.wait_for(stop_event.wait(), timeout=120)
     except asyncio.TimeoutError:
         pass
 

@@ -34,11 +34,11 @@ class Settings(BaseSettings):
     meta_health_monitor_enabled: bool = True
     meta_health_check_interval_minutes: int = 360
     meta_comment_sync_enabled: bool = True
-    meta_comment_sync_interval_seconds: int = 120
+    meta_comment_sync_interval_seconds: int = 300
     meta_comment_sync_post_limit: int = 10
     meta_comment_sync_comment_limit: int = 25
     meta_messenger_sync_enabled: bool = True
-    meta_messenger_sync_interval_seconds: int = 120
+    meta_messenger_sync_interval_seconds: int = 300
     meta_messenger_sync_conv_limit: int = 15
     meta_messenger_sync_message_limit: int = 10
 
