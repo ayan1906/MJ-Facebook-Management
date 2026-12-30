@@ -153,10 +153,10 @@ export default function TimePicker({
                       style={
                         active
                           ? {
-                              backgroundColor: 'var(--bg-inverse)',
-                              color: 'var(--text-inverse)',
-                              fontWeight: 600,
-                            }
+                            backgroundColor: 'var(--bg-inverse)',
+                            color: 'var(--text-inverse)',
+                            fontWeight: 600,
+                          }
                           : { color: 'var(--text-primary)' }
                       }
                     >
@@ -184,10 +184,10 @@ export default function TimePicker({
                       style={
                         active
                           ? {
-                              backgroundColor: 'var(--bg-inverse)',
-                              color: 'var(--text-inverse)',
-                              fontWeight: 600,
-                            }
+                            backgroundColor: 'var(--bg-inverse)',
+                            color: 'var(--text-inverse)',
+                            fontWeight: 600,
+                          }
                           : { color: 'var(--text-primary)' }
                       }
                     >
@@ -213,10 +213,10 @@ export default function TimePicker({
                       style={
                         active
                           ? {
-                              backgroundColor: 'var(--bg-inverse)',
-                              color: 'var(--text-inverse)',
-                              fontWeight: 600,
-                            }
+                            backgroundColor: 'var(--bg-inverse)',
+                            color: 'var(--text-inverse)',
+                            fontWeight: 600,
+                          }
                           : { color: 'var(--text-primary)' }
                       }
                     >
@@ -246,15 +246,15 @@ export default function TimePicker({
                     style={
                       active
                         ? {
-                            backgroundColor: 'var(--bg-inverse)',
-                            color: 'var(--text-inverse)',
-                            borderColor: 'var(--bg-inverse)',
-                          }
+                          backgroundColor: 'var(--bg-inverse)',
+                          color: 'var(--text-inverse)',
+                          borderColor: 'var(--bg-inverse)',
+                        }
                         : {
-                            backgroundColor: 'var(--bg-surface)',
-                            color: 'var(--text-secondary)',
-                            borderColor: 'var(--border-subtle)',
-                          }
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--text-secondary)',
+                          borderColor: 'var(--border-subtle)',
+                        }
                     }
                   >
                     {preset.label}
