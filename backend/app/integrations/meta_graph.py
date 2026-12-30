@@ -27,6 +27,7 @@ _AMBIGUOUS_PUBLISH_ERROR_CODES = {1, 2}
 _REAUTH_ERROR_CODES = {190, 102}
 _REAUTH_SUBCODES = {458, 459, 460, 463, 464, 467, 490}
 _PERMISSION_ERROR_CODES = {10, 200, 294}
+_APP_BLOCKED_SUBCODES = {5258005}
 _MESSAGING_WINDOW_SUBCODES = {2018278, 2018276, 2018109}
 
 _shared_http_client: httpx.Client | None = None
@@ -89,6 +90,8 @@ def _classify_meta_error(
         return "needs_reauth", True
     if code == 10 and subcode in _MESSAGING_WINDOW_SUBCODES:
         return "outside_window", False
+    if code == 200 and subcode in _APP_BLOCKED_SUBCODES:
+        return "app_access_blocked", False
     if code in _PERMISSION_ERROR_CODES or (isinstance(code, int) and 200 <= code <= 299):
         return "permission_missing", False
     if is_publish_write and (

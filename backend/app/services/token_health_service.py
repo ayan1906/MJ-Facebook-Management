@@ -106,6 +106,14 @@ def inspect_and_sync_page(
             page.automation_enabled = False
             page.last_health_check_status = "needs_reauth"
             page.last_error = _friendly_reauth_message(exc.code, exc.subcode)
+        elif exc.category == "app_access_blocked":
+            page.connection_status = "temporarily_unavailable"
+            page.last_health_check_status = "app_access_blocked"
+            page.last_error = (
+                "Meta blocked API access for this app or developer account "
+                "(code 200 / subcode 5258005). Complete Account Confirmation or "
+                "check App Dashboard alerts in Meta for Developers."
+            )
         elif exc.category == "permission_missing":
             page.connection_status = "permission_missing"
             page.last_health_check_status = "permission_missing"
