@@ -107,13 +107,39 @@ def inspect_and_sync_page(
             page.last_health_check_status = "needs_reauth"
             page.last_error = _friendly_reauth_message(exc.code, exc.subcode)
         elif exc.category == "app_access_blocked":
-            page.connection_status = "temporarily_unavailable"
-            page.last_health_check_status = "app_access_blocked"
-            page.last_error = (
-                "Meta blocked API access for this app or developer account "
-                "(code 200 / subcode 5258005). Complete Account Confirmation or "
-                "check App Dashboard alerts in Meta for Developers."
-            )
+            # /debug_token uses the App Access Token, which Meta can restrict (5258005)
+            # even when the Page token itself still works for Posts, Comments & Messenger.
+            try:
+                meta = fetch_page_metadata(page.fb_page_id, token)
+            except MetaGraphError as meta_exc:
+                if meta_exc.category == "needs_reauth":
+                    page.connection_status = "needs_reauthorization"
+                    page.token_is_valid = False
+                    page.automation_enabled = False
+                    page.last_health_check_status = "needs_reauth"
+                    page.last_error = _friendly_reauth_message(meta_exc.code, meta_exc.subcode)
+                else:
+                    page.connection_status = "temporarily_unavailable"
+                    page.last_health_check_status = "app_access_blocked"
+                    page.last_error = (
+                        "Meta blocked API access for this app or developer account "
+                        "(code 200 / subcode 5258005). Complete Account Confirmation or "
+                        "check App Dashboard alerts in Meta for Developers."
+                    )
+                db.commit()
+                return page, meta_exc
+
+            page.name = meta.get("name") or page.name
+            page.category = meta.get("category") or page.category
+            page.profile_picture_url = meta.get("picture_url") or page.profile_picture_url
+            page.last_synced_at = now
+            page.token_is_valid = True
+            page.connection_status = "connected"
+            page.is_connected = True
+            page.last_health_check_status = "ok"
+            page.last_error = None
+            db.commit()
+            return page, None
         elif exc.category == "permission_missing":
             page.connection_status = "permission_missing"
             page.last_health_check_status = "permission_missing"
