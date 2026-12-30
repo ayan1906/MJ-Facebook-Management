@@ -6,6 +6,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.permissions import (
+    ROLE_ADMIN,
+    ROLE_MODERATOR,
+    ROLE_OWNER,
+    WorkspaceRoleContext,
+    require_workspace_role,
+)
 from app.core.security import get_current_user
 from app.database.session import get_db
 from app.models.comment_reply_rule import CommentReplyRule
@@ -15,6 +22,7 @@ from app.models.user import User
 from app.services.usage_service import SubscriptionLimitExceededError, enforce_usage_limit
 
 router = APIRouter(prefix="/settings", tags=["settings"])
+require_rule_editor = require_workspace_role(ROLE_OWNER, ROLE_ADMIN, ROLE_MODERATOR)
 
 
 class ReplySettingUpdate(BaseModel):
@@ -205,13 +213,13 @@ def list_reply_rules(
 @router.post("/rules", status_code=status.HTTP_201_CREATED)
 def create_reply_rule(
     payload: RuleCreate,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_rule_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Create a keyword or post-specific comment/inbox reply rule."""
-    _verify_page_ownership(db, current_user.workspace_id, payload.facebook_page_id)
+    _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
     try:
-        enforce_usage_limit(db, current_user.workspace_id, "automation_rules", increment=1)
+        enforce_usage_limit(db, ctx.workspace_id, "automation_rules", increment=1)
     except SubscriptionLimitExceededError as exc:
         raise HTTPException(
             status_code=exc.http_status,
@@ -227,7 +235,7 @@ def create_reply_rule(
     fb_post_id = (payload.fb_post_id or "").strip() or None
     post_title = (payload.post_title or "").strip()[:255] or None
     rule = CommentReplyRule(
-        workspace_id=current_user.workspace_id,
+        workspace_id=ctx.workspace_id,
         facebook_page_id=payload.facebook_page_id,
         fb_post_id=fb_post_id,
         post_title=post_title if fb_post_id else None,
@@ -250,19 +258,19 @@ def create_reply_rule(
 def update_reply_rule(
     rule_id: uuid.UUID,
     payload: RuleUpdate,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_rule_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Update a keyword or post-specific comment/inbox reply rule."""
     rule = db.scalar(select(CommentReplyRule).where(CommentReplyRule.id == rule_id))
     if rule is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found.")
-    if rule.workspace_id != current_user.workspace_id:
+    if rule.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
     fields = payload.model_fields_set
     if "facebook_page_id" in fields:
-        _verify_page_ownership(db, current_user.workspace_id, payload.facebook_page_id)
+        _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
         rule.facebook_page_id = payload.facebook_page_id
     if "fb_post_id" in fields:
         rule.fb_post_id = (payload.fb_post_id or "").strip() or None
@@ -299,14 +307,14 @@ def update_reply_rule(
 @router.delete("/rules/{rule_id}")
 def delete_reply_rule(
     rule_id: uuid.UUID,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_rule_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
     """Delete a keyword reply rule owned by the authenticated workspace."""
     rule = db.scalar(select(CommentReplyRule).where(CommentReplyRule.id == rule_id))
     if rule is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found.")
-    if rule.workspace_id != current_user.workspace_id:
+    if rule.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
     db.delete(rule)

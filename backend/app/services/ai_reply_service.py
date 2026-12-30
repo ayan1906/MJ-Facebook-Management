@@ -23,6 +23,10 @@ from app.services.ai_providers import (
     sanitize_error_text,
 )
 
+from app.services.knowledge_rag_service import (
+    format_rag_context_block,
+    retrieve_relevant_knowledge,
+)
 logger = logging.getLogger(__name__)
 
 ALLOWED_REPLY_MODES: tuple[str, ...] = ("ai_reply", "auto_reply", "manual")
@@ -354,18 +358,26 @@ def generate_ai_reply_for_channel(
         else setting.messenger_ai_instruction
     )
     profile_context = _get_workspace_ai_profile(db, workspace_id)
+    try:
+        rag_chunks = retrieve_relevant_knowledge(db, workspace_id, cleaned_input)
+        rag_block = format_rag_context_block(rag_chunks)
+    except Exception:
+        logger.warning("ai_reply_rag_lookup_failed workspace=%s channel=%s", workspace_id, channel_key)
+        rag_block = ""
+
+    combined_profile = "\n\n".join(p for p in (profile_context, rag_block) if p).strip()
     if page_name and page_name.strip():
         instruction = build_default_system_prompt(
             channel=channel_key,
             page_name=page_name,
             page_category=page_category,
             custom_instruction=custom_instruction,
-            profile_context=profile_context,
+            profile_context=combined_profile,
         )
-    elif profile_context:
+    elif combined_profile:
         instruction = (
             "Profile/Business info (use only when relevant):\n"
-            f"{profile_context}\n\n{(custom_instruction or '').strip()}"
+            f"{combined_profile}\n\n{(custom_instruction or '').strip()}"
         ).strip()[:8000]
     else:
         instruction = custom_instruction

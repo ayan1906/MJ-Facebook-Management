@@ -17,7 +17,9 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageCircle,
   MessageSquare,
+  MessagesSquare,
   PanelLeftClose,
   PanelLeftOpen,
   PenSquare,
@@ -53,6 +55,8 @@ const NAV_GROUPS = [
     items: [
       { to: '/messenger', label: 'Messenger Inbox', icon: Inbox },
       { to: '/comments', label: 'Comment Manager', icon: MessageSquare },
+      { to: '/dm-logs', label: 'DM Logs', icon: MessageCircle },
+      { to: '/comment-logs', label: 'Comment Logs', icon: MessagesSquare },
     ],
   },
   {

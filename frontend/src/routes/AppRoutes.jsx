@@ -76,6 +76,28 @@ export default function AppRoutes() {
             <Route path="/dashboard" element={<DashboardPage />} />
             <Route path="/messenger" element={<MessengerInboxPage />} />
             <Route path="/comments" element={<CommentsPage />} />
+            <Route
+              path="/dm-logs"
+              element={
+                <ReplyLogsPage
+                  key="dm-logs"
+                  fixedPlatform="messenger"
+                  pageTitle="DM Logs"
+                  pageSubtitle="Real-time log showing which customer received each Messenger DM."
+                />
+              }
+            />
+            <Route
+              path="/comment-logs"
+              element={
+                <ReplyLogsPage
+                  key="comment-logs"
+                  fixedPlatform="comment"
+                  pageTitle="Comment Logs"
+                  pageSubtitle="Real-time log showing which customer received each Facebook comment reply."
+                />
+              }
+            />
             <Route path="/content-calendar" element={<ContentCalendarPage />} />
             <Route path="/create-post" element={<CreatePostPage />} />
             <Route path="/scheduled-posts" element={<ScheduledPostsPage />} />

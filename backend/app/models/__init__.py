@@ -16,6 +16,7 @@ from app.models.comment_reply_rule import CommentReplyRule
 from app.models.customer_contact import CustomerContact
 from app.models.facebook_page import FacebookPage
 from app.models.knowledge import KnowledgeItem
+from app.models.knowledge_rag import KnowledgeChunk, KnowledgeDocument
 from app.models.messenger import MessengerConversation, MessengerMessage
 from app.models.messenger_reply_rule import MessengerReplyRule
 from app.models.meta_oauth import MetaOAuthSession
@@ -30,6 +31,7 @@ from app.models.usage_event import UsageEvent
 from app.models.user import User
 from app.models.webhook_event import MetaWebhookEvent
 from app.models.workspace import Workspace
+from app.models.workspace_task import WorkspaceTask
 
 __all__ = [
     "Workspace",
@@ -42,6 +44,8 @@ __all__ = [
     "MessengerReplyRule",
     "ReplyLog",
     "KnowledgeItem",
+    "KnowledgeDocument",
+    "KnowledgeChunk",
     "ReplySetting",
     "Subscription",
     "Plan",
@@ -64,4 +68,5 @@ __all__ = [
     "ScheduledPost",
     "WorkspaceMembership",
     "WorkspaceInvitation",
+    "WorkspaceTask",
 ]

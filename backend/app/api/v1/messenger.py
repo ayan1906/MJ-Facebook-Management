@@ -9,6 +9,13 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.permissions import (
+    ROLE_ADMIN,
+    ROLE_MODERATOR,
+    ROLE_OWNER,
+    WorkspaceRoleContext,
+    require_workspace_role,
+)
 from app.core.security import get_current_user
 from app.database.session import get_db
 from app.models.facebook_page import FacebookPage
@@ -26,6 +33,7 @@ from app.services.messenger_automation_service import (
 from app.services.usage_service import SubscriptionLimitExceededError, enforce_usage_limit
 
 router = APIRouter(prefix="/messenger", tags=["messenger"])
+require_messenger_rule_editor = require_workspace_role(ROLE_OWNER, ROLE_ADMIN, ROLE_MODERATOR)
 
 
 class MessengerReplyRequest(BaseModel):
@@ -453,20 +461,20 @@ def list_messenger_rules(
 @router.post("/rules", status_code=status.HTTP_201_CREATED)
 def create_messenger_rule(
     payload: MessengerRuleCreate,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_messenger_rule_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Create a Messenger keyword/postback reply rule scoped to the workspace."""
-    _verify_page_ownership(db, current_user.workspace_id, payload.facebook_page_id)
+    _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
     try:
-        enforce_usage_limit(db, current_user.workspace_id, "automation_rules", increment=1)
+        enforce_usage_limit(db, ctx.workspace_id, "automation_rules", increment=1)
     except SubscriptionLimitExceededError as exc:
         raise HTTPException(
             status_code=exc.http_status,
             detail=exc.to_payload(),
         ) from exc
     rule = MessengerReplyRule(
-        workspace_id=current_user.workspace_id,
+        workspace_id=ctx.workspace_id,
         facebook_page_id=payload.facebook_page_id,
         name=payload.name.strip(),
         keyword=payload.keyword.strip(),
@@ -485,19 +493,19 @@ def create_messenger_rule(
 def update_messenger_rule(
     rule_id: uuid.UUID,
     payload: MessengerRuleUpdate,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_messenger_rule_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Update a Messenger reply rule owned by the workspace."""
     rule = db.scalar(select(MessengerReplyRule).where(MessengerReplyRule.id == rule_id))
     if rule is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found.")
-    if rule.workspace_id != current_user.workspace_id:
+    if rule.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
     fields = payload.model_fields_set
     if "facebook_page_id" in fields:
-        _verify_page_ownership(db, current_user.workspace_id, payload.facebook_page_id)
+        _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
         rule.facebook_page_id = payload.facebook_page_id
     if "name" in fields and payload.name is not None:
         rule.name = payload.name.strip()
@@ -520,14 +528,14 @@ def update_messenger_rule(
 @router.delete("/rules/{rule_id}")
 def delete_messenger_rule(
     rule_id: uuid.UUID,
-    current_user: User = Depends(get_current_user),
+    ctx: WorkspaceRoleContext = Depends(require_messenger_rule_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
     """Delete a Messenger reply rule owned by the workspace."""
     rule = db.scalar(select(MessengerReplyRule).where(MessengerReplyRule.id == rule_id))
     if rule is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found.")
-    if rule.workspace_id != current_user.workspace_id:
+    if rule.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
     db.delete(rule)

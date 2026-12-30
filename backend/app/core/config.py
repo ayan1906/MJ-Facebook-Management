@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_service_role_key: str = ""
     supabase_jwt_secret: str = ""
+    knowledge_storage_backend: str = "auto"  # auto | supabase | local
+    supabase_knowledge_bucket: str = "mj-private-knowledge"
 
     # Backend-only Super Admin bootstrap configuration (never hardcoded password)
     super_admin_email: str = "adasr0099@gmail.com"

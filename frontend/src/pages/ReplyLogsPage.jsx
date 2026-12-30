@@ -32,12 +32,18 @@ function formatDateTime(iso) {
   })
 }
 
-export default function ReplyLogsPage() {
+export default function ReplyLogsPage({
+  fixedPlatform = null,
+  pageTitle = 'Reply History',
+  pageSubtitle = 'Audit trail of real automated and manual Comment and Messenger replies.',
+}) {
   const { user } = useAuth()
   const [selectedPage, setSelectedPage] = useState('all')
-  const [platformFilter, setPlatformFilter] = useState('all')
+  const [platformFilter, setPlatformFilter] = useState(fixedPlatform || 'all')
   const [statusFilter, setStatusFilter] = useState('all')
   const [pageNum, setPageNum] = useState(1)
+
+  const effectivePlatform = fixedPlatform || platformFilter
 
   const pagesQuery = useQuery({
     queryKey: ['customer', user?.id, 'pages'],
@@ -49,7 +55,7 @@ export default function ReplyLogsPage() {
     page: pageNum,
     page_size: PAGE_SIZE,
     ...(selectedPage !== 'all' ? { page_id: selectedPage } : {}),
-    ...(platformFilter !== 'all' ? { platform: platformFilter } : {}),
+    ...(effectivePlatform !== 'all' ? { platform: effectivePlatform } : {}),
     ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
   }
 
@@ -71,8 +77,8 @@ export default function ReplyLogsPage() {
   return (
     <div>
       <PageHeader
-        title="Reply History"
-        subtitle="Audit trail of real automated and manual Comment and Messenger replies."
+        title={pageTitle}
+        subtitle={pageSubtitle}
         action={
           <button
             type="button"
@@ -104,19 +110,21 @@ export default function ReplyLogsPage() {
           ))}
         </select>
 
-        <select
-          value={platformFilter}
-          onChange={(e) => {
-            setPlatformFilter(e.target.value)
-            setPageNum(1)
-          }}
-          aria-label="Filter by channel"
-          className="mj-input rounded-lg px-3 py-1.5 text-sm"
-        >
-          <option value="all">All Channels</option>
-          <option value="comment">Comments</option>
-          <option value="messenger">Messenger</option>
-        </select>
+        {!fixedPlatform && (
+          <select
+            value={platformFilter}
+            onChange={(e) => {
+              setPlatformFilter(e.target.value)
+              setPageNum(1)
+            }}
+            aria-label="Filter by channel"
+            className="mj-input rounded-lg px-3 py-1.5 text-sm"
+          >
+            <option value="all">All Channels</option>
+            <option value="comment">Comments</option>
+            <option value="messenger">Messenger</option>
+          </select>
+        )}
 
         <select
           value={statusFilter}
@@ -151,8 +159,20 @@ export default function ReplyLogsPage() {
       ) : logs.length === 0 ? (
         <EmptyState
           icon={FileText}
-          title="No reply logs yet"
-          description="Reply logs will appear here once comments or messages are processed."
+          title={
+            fixedPlatform === 'messenger'
+              ? 'No DM logs yet'
+              : fixedPlatform === 'comment'
+                ? 'No comment logs yet'
+                : 'No reply logs yet'
+          }
+          description={
+            fixedPlatform === 'messenger'
+              ? 'DM logs will appear here once Messenger replies are sent.'
+              : fixedPlatform === 'comment'
+                ? 'Comment reply logs will appear here once comments are replied to.'
+                : 'Reply logs will appear here once comments or messages are processed.'
+          }
         />
       ) : (
         <div className="space-y-3">
@@ -169,10 +189,13 @@ export default function ReplyLogsPage() {
                 }}
               >
                 <tr>
+                  <th className="px-4 py-3">Customer</th>
                   <th className="px-4 py-3">Page</th>
-                  <th className="px-4 py-3">Channel</th>
-                  <th className="px-4 py-3">Original Message</th>
-                  <th className="px-4 py-3">Reply</th>
+                  {!fixedPlatform && <th className="px-4 py-3">Channel</th>}
+                  <th className="px-4 py-3">
+                    {fixedPlatform === 'comment' ? 'Comment' : 'Incoming Message'}
+                  </th>
+                  <th className="px-4 py-3">Reply Sent</th>
                   <th className="px-4 py-3">Rule</th>
                   <th className="px-4 py-3">Time</th>
                   <th className="px-4 py-3">Status</th>
@@ -199,14 +222,22 @@ export default function ReplyLogsPage() {
                       className="whitespace-nowrap px-4 py-3 text-xs font-medium"
                       style={{ color: 'var(--text-primary)' }}
                     >
-                      {log.page_name || '—'}
+                      {log.customer_name || '—'}
                     </td>
                     <td
-                      className="whitespace-nowrap px-4 py-3 text-xs capitalize"
+                      className="whitespace-nowrap px-4 py-3 text-xs"
                       style={{ color: 'var(--text-secondary)' }}
                     >
-                      {log.platform || '—'}
+                      {log.page_name || '—'}
                     </td>
+                    {!fixedPlatform && (
+                      <td
+                        className="whitespace-nowrap px-4 py-3 text-xs capitalize"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {log.platform || '—'}
+                      </td>
+                    )}
                     <td
                       className="max-w-xs px-4 py-3 text-xs"
                       style={{ color: 'var(--text-secondary)' }}
