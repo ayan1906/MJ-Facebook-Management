@@ -173,7 +173,8 @@ export default function AiKnowledgePage() {
       invalidateAll()
       if (doc.status === 'completed') {
         setErrorMsg('')
-        setNotice(`Indexed "${doc.title}" (${doc.chunk_count} chunks).`)
+        const modeNote = doc.embedding_provider === 'lexical' ? ' · keyword search' : ''
+        setNotice(`Indexed "${doc.title}" (${doc.chunk_count} chunks${modeNote}).`)
       } else {
         setNotice('')
         setErrorMsg(doc.error_message || 'PDF uploaded, but indexing failed.')
@@ -188,7 +189,8 @@ export default function AiKnowledgePage() {
       invalidateAll()
       if (doc.status === 'completed') {
         setErrorMsg('')
-        setNotice(`Re-indexed "${doc.title}" (${doc.chunk_count} chunks).`)
+        const modeNote = doc.embedding_provider === 'lexical' ? ' · keyword search' : ''
+        setNotice(`Re-indexed "${doc.title}" (${doc.chunk_count} chunks${modeNote}).`)
       } else {
         setNotice('')
         setErrorMsg(doc.error_message || 'Re-indexing failed.')
@@ -278,25 +280,30 @@ export default function AiKnowledgePage() {
         <StatCard label="Manual Entries" value={overview?.manual_count ?? 0} />
         <StatCard label="PDF Documents" value={overview?.document_count ?? 0} />
         <StatCard label="Indexed PDFs" value={overview?.document_completed_count ?? 0} />
-        <StatCard label="Embedded Chunks" value={overview?.embedded_chunk_count ?? 0} />
+        <StatCard
+          label={overview?.retrieval_mode === 'keyword' ? 'Keyword Chunks' : 'Indexed Chunks'}
+          value={overview?.total_chunk_count ?? overview?.embedded_chunk_count ?? 0}
+        />
       </div>
 
       {embedding && !embedding.ready && (
         <div
-          role="alert"
-          className="flex items-start gap-2 rounded-xl border px-4 py-3 text-xs font-medium"
+          role="status"
+          className="flex items-start gap-2 rounded-xl border px-4 py-3 text-xs"
           style={{
-            backgroundColor: 'var(--bg-offwhite)',
+            backgroundColor: 'var(--bg-subtle)',
             borderColor: 'var(--border-strong)',
-            color: 'var(--text-on-offwhite)',
+            color: 'var(--text-primary)',
           }}
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{embedding.message}</span>
+          <span>
+            <strong>Keyword search mode active.</strong> PDFs and manual entries are indexed and searchable for AI replies without an embedding key (XKIRO supports chat only). Add a Gemini, OpenAI, or OpenRouter key in AI Settings to upgrade to semantic vector search.
+          </span>
         </div>
       )}
 
-      {errorMsg && (
+      {errorMsg && errorMsg !== embedding?.message && (
         <div
           role="alert"
           className="flex items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs font-medium"
@@ -552,7 +559,11 @@ export default function AiKnowledgePage() {
                     </div>
                     <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                       {doc.filename} · {formatBytes(doc.file_size_bytes)} · {doc.chunk_count} chunks
-                      {doc.embedding_provider ? ` · ${doc.embedding_provider} / ${doc.embedding_model}` : ''}
+                      {doc.embedding_provider === 'lexical'
+                        ? ' · keyword search'
+                        : doc.embedding_provider
+                          ? ` · ${doc.embedding_provider} / ${doc.embedding_model}`
+                          : ''}
                     </p>
                     {doc.error_message && (
                       <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
@@ -633,9 +644,9 @@ export default function AiKnowledgePage() {
 
           {ragResults && (
             <div className="space-y-2.5">
-              {!ragResults.embedding_ready && ragResults.embedding_message && (
-                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                  {ragResults.embedding_message}
+              {!ragResults.embedding_ready && (
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  Showing results using keyword search mode (no embedding API key configured).
                 </p>
               )}
               {ragResults.results.length === 0 ? (
@@ -648,7 +659,7 @@ export default function AiKnowledgePage() {
                         [{ch.source_type.toUpperCase()}] {ch.title}
                       </span>
                       <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        score: {ch.score}
+                        {ch.match_mode ? `${ch.match_mode} · ` : ''}score: {ch.score}
                       </span>
                     </div>
                     <p className="whitespace-pre-wrap text-xs" style={{ color: 'var(--text-secondary)' }}>

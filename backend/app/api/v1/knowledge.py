@@ -161,14 +161,25 @@ def knowledge_overview(
         )
         or 0
     )
+    total_chunks = int(
+        db.scalar(
+            select(func.count(KnowledgeChunk.id)).where(KnowledgeChunk.workspace_id == ws_id)
+        )
+        or 0
+    )
+    keyword_chunks = max(0, total_chunks - embedded_chunks)
+    embedding_info = get_embedding_readiness(db, ws_id)
     return {
         "manual_count": manual_count,
         "document_count": doc_total,
         "document_completed_count": doc_completed,
         "document_failed_count": doc_failed,
         "embedded_chunk_count": embedded_chunks,
+        "keyword_chunk_count": keyword_chunks,
+        "total_chunk_count": total_chunks,
+        "retrieval_mode": "semantic" if embedding_info["ready"] else "keyword",
         "categories": list(KNOWLEDGE_CATEGORIES),
-        "embedding": get_embedding_readiness(db, ws_id),
+        "embedding": embedding_info,
     }
 
 
@@ -437,5 +448,6 @@ def retrieve_knowledge_endpoint(
         "query": payload.query,
         "embedding_ready": readiness["ready"],
         "embedding_message": readiness["message"],
+        "retrieval_mode": results[0]["match_mode"] if results else ("semantic" if readiness["ready"] else "keyword"),
         "results": results,
     }

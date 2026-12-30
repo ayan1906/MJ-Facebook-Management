@@ -278,13 +278,32 @@ def test_manual_crud_pdf_rag_retrieval_isolation_and_delete(kb_env, monkeypatch)
     assert client.post("/api/v1/knowledge/retrieve", json={"query": "delivery"}).json()["results"] == []
     assert client.delete(f"/api/v1/knowledge/documents/{doc_id}").status_code == 404
 
-    r_fail_doc = client.post(
+    # Workspace B (XKIRO-only, no embedding key) indexes honestly using lexical keyword search (no fake vectors!)
+    r_lex_doc = client.post(
         "/api/v1/knowledge/documents/upload",
-        json={"title": "No Embed Key", "filename": "x.pdf", "content_type": "application/pdf", "file_base64": pdf_b64},
+        json={"title": "XKIRO Keyword PDF", "filename": "x.pdf", "content_type": "application/pdf", "file_base64": pdf_b64},
     )
-    assert r_fail_doc.status_code == 201
-    assert r_fail_doc.json()["status"] == "failed"
-    assert "xkiro" in (r_fail_doc.json()["error_message"] or "").lower()
+    assert r_lex_doc.status_code == 201
+    lex_body = r_lex_doc.json()
+    assert lex_body["status"] == "completed"
+    assert lex_body["chunk_count"] == 1
+    assert lex_body["embedding_provider"] == "lexical"
+    assert lex_body["embedding_model"] == "keyword-v1"
+    with SessionLocal() as db:
+        ws_b_chunks = db.scalars(
+            select(KnowledgeChunk).where(KnowledgeChunk.document_id == uuid.UUID(lex_body["id"]))
+        ).all()
+        assert len(ws_b_chunks) == 1
+        assert ws_b_chunks[0].embedding_json is None
+
+    # Keyword retrieval finds WS B's own PDF and ignores unrelated queries; still isolated from WS A
+    r_lex_hit = client.post("/api/v1/knowledge/retrieve", json={"query": "refund policy", "top_k": 3, "threshold": 0.35})
+    assert r_lex_hit.status_code == 200
+    assert r_lex_hit.json()["retrieval_mode"] == "keyword"
+    assert len(r_lex_hit.json()["results"]) == 1
+    assert r_lex_hit.json()["results"][0]["title"] == "XKIRO Keyword PDF"
+    assert r_lex_hit.json()["results"][0]["match_mode"] == "keyword"
+    assert client.post("/api/v1/knowledge/retrieve", json={"query": "winter jackets"}).json()["results"] == []
 
     # Delete WS A doc removes DB row, chunks, and private file
     active["user_id"] = kb_env["ids"]["owner_a"]

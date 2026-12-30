@@ -44,9 +44,23 @@ DEFAULT_CHUNK_OVERLAP = 150
 DEFAULT_TOP_K = 4
 DEFAULT_SIMILARITY_THRESHOLD = 0.35
 EMBED_BATCH_SIZE = 32
+LEXICAL_PROVIDER = "lexical"
+LEXICAL_MODEL = "keyword-v1"
 
 _MULTI_SPACE_RE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_TOKEN_RE = re.compile(r"[a-z0-9\u0980-\u09ff]+")
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+        "for", "from", "give", "have", "how", "i", "in", "is", "it", "me", "my",
+        "of", "on", "or", "our", "please", "tell", "that", "the", "this", "to",
+        "us", "we", "what", "when", "where", "which", "who", "will", "with",
+        "you", "your", "about", "any", "info", "details", "need", "want",
+        "ki", "koto", "kobe", "kothay", "er", "ar", "ta", "ti", "amar", "apnar",
+        "apnader", "ami", "কি", "কত", "কবে", "কোথায়", "এর", "আর", "এবং", "আমাদের",
+    }
+)
 
 
 class KnowledgeProcessingError(RuntimeError):
@@ -184,6 +198,53 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+def _tokenize_for_search(text: str) -> list[str]:
+    """Tokenize English and Bangla text for lexical keyword search."""
+    tokens = _TOKEN_RE.findall((text or "").lower())
+    filtered = [
+        tok
+        for tok in tokens
+        if tok not in _STOPWORDS and (len(tok) > 1 or tok.isdigit() or ord(tok[0]) >= 0x0980)
+    ]
+    return filtered or [tok for tok in tokens if len(tok) > 1 or tok.isdigit()]
+
+
+def _lexical_score(
+    query_tokens: list[str],
+    query_phrase: str,
+    title: str,
+    content: str,
+    idf_map: dict[str, float],
+) -> float:
+    """Compute a normalized [0.0, 1.0] IDF-weighted keyword overlap score."""
+    if not query_tokens:
+        return 0.0
+    unique_query = list(dict.fromkeys(query_tokens))
+    title_tokens = set(_tokenize_for_search(title))
+    content_tokens = set(_tokenize_for_search(content))
+    all_tokens = title_tokens | content_tokens
+
+    total_weight = sum(idf_map.get(tok, 1.0) for tok in unique_query) or 1.0
+    matched_weight = 0.0
+    title_bonus = 0.0
+    for tok in unique_query:
+        if tok in all_tokens:
+            w = idf_map.get(tok, 1.0)
+            matched_weight += w
+            if tok in title_tokens:
+                title_bonus += 0.1 * w
+
+    if matched_weight == 0.0:
+        return 0.0
+
+    score = matched_weight / total_weight
+    score += min(0.15, title_bonus / total_weight)
+    haystack = f"{title} {content}".lower()
+    if len(query_phrase) >= 4 and query_phrase in haystack:
+        score += 0.15
+    return min(1.0, score)
+
+
 def index_manual_knowledge_item(
     db: Session,
     item: KnowledgeItem,
@@ -216,7 +277,7 @@ def index_manual_knowledge_item(
         )
         vectors = _embed_in_batches(config, chunks)
     except EmbeddingProviderError as exc:
-        # Save unembedded chunks so lexical search still works, and surface the honest error.
+        is_no_embed_key = exc.category == "embedding_not_configured"
         for idx, text in enumerate(chunks):
             db.add(
                 KnowledgeChunk(
@@ -227,10 +288,12 @@ def index_manual_knowledge_item(
                     title=item.title,
                     chunk_index=idx,
                     content=text,
+                    embedding_provider=LEXICAL_PROVIDER if is_no_embed_key else None,
+                    embedding_model=LEXICAL_MODEL if is_no_embed_key else None,
                 )
             )
         db.commit()
-        return len(chunks), str(exc)
+        return len(chunks), None if is_no_embed_key else str(exc)
 
     for idx, (text, vec) in enumerate(zip(chunks, vectors)):
         db.add(
@@ -275,10 +338,19 @@ def index_pdf_document(
         if not chunks:
             raise KnowledgeProcessingError("PDF produced zero text chunks after cleaning.")
 
-        config = resolve_workspace_embedding_config(
-            db, doc.workspace_id, preferred_provider=preferred_provider
-        )
-        vectors = _embed_in_batches(config, chunks)
+        use_lexical = False
+        config: WorkspaceEmbeddingConfig | None = None
+        vectors: list[list[float]] = []
+        try:
+            config = resolve_workspace_embedding_config(
+                db, doc.workspace_id, preferred_provider=preferred_provider
+            )
+            vectors = _embed_in_batches(config, chunks)
+        except EmbeddingProviderError as exc:
+            if exc.category != "embedding_not_configured":
+                raise
+            # Honest keyword indexing (embedding_json stays NULL; never substitute fake vectors).
+            use_lexical = True
 
         db.execute(
             delete(KnowledgeChunk).where(
@@ -286,26 +358,44 @@ def index_pdf_document(
                 KnowledgeChunk.document_id == doc.id,
             )
         )
-        for idx, (text, vec) in enumerate(zip(chunks, vectors)):
-            db.add(
-                KnowledgeChunk(
-                    workspace_id=doc.workspace_id,
-                    source_type="pdf",
-                    document_id=doc.id,
-                    category="pdf_document",
-                    title=doc.title,
-                    chunk_index=idx,
-                    content=text,
-                    embedding_provider=config.provider,
-                    embedding_model=config.model,
-                    embedding_dim=len(vec),
-                    embedding_json=vec,
+        if use_lexical or config is None:
+            for idx, text in enumerate(chunks):
+                db.add(
+                    KnowledgeChunk(
+                        workspace_id=doc.workspace_id,
+                        source_type="pdf",
+                        document_id=doc.id,
+                        category="pdf_document",
+                        title=doc.title,
+                        chunk_index=idx,
+                        content=text,
+                        embedding_provider=LEXICAL_PROVIDER,
+                        embedding_model=LEXICAL_MODEL,
+                    )
                 )
-            )
+            doc.embedding_provider = LEXICAL_PROVIDER
+            doc.embedding_model = LEXICAL_MODEL
+        else:
+            for idx, (text, vec) in enumerate(zip(chunks, vectors)):
+                db.add(
+                    KnowledgeChunk(
+                        workspace_id=doc.workspace_id,
+                        source_type="pdf",
+                        document_id=doc.id,
+                        category="pdf_document",
+                        title=doc.title,
+                        chunk_index=idx,
+                        content=text,
+                        embedding_provider=config.provider,
+                        embedding_model=config.model,
+                        embedding_dim=len(vec),
+                        embedding_json=vec,
+                    )
+                )
+            doc.embedding_provider = config.provider
+            doc.embedding_model = config.model
         doc.status = "completed"
         doc.chunk_count = len(chunks)
-        doc.embedding_provider = config.provider
-        doc.embedding_model = config.model
         doc.error_message = None
         doc.indexed_at = datetime.now(timezone.utc)
         db.commit()
@@ -328,6 +418,64 @@ def index_pdf_document(
         return doc
 
 
+def _serialize_chunk_hit(chunk: KnowledgeChunk, score: float, match_mode: str) -> dict[str, Any]:
+    return {
+        "id": str(chunk.id),
+        "source_type": chunk.source_type,
+        "title": chunk.title,
+        "category": chunk.category,
+        "chunk_index": chunk.chunk_index,
+        "score": round(score, 4),
+        "match_mode": match_mode,
+        "content": chunk.content,
+        "document_id": str(chunk.document_id) if chunk.document_id else None,
+        "knowledge_item_id": str(chunk.knowledge_item_id) if chunk.knowledge_item_id else None,
+    }
+
+
+def _retrieve_lexical(
+    db: Session,
+    workspace_id: uuid.UUID,
+    cleaned_query: str,
+    *,
+    top_k: int,
+    threshold: float,
+) -> list[dict[str, Any]]:
+    chunks = list(
+        db.scalars(
+            select(KnowledgeChunk).where(KnowledgeChunk.workspace_id == workspace_id)
+        ).all()
+    )
+    if not chunks:
+        return []
+
+    query_tokens = _tokenize_for_search(cleaned_query)
+    if not query_tokens:
+        return []
+    unique_query = set(query_tokens)
+    doc_freq: dict[str, int] = {tok: 0 for tok in unique_query}
+    for ch in chunks:
+        toks = set(_tokenize_for_search(f"{ch.title} {ch.content}"))
+        for tok in unique_query:
+            if tok in toks:
+                doc_freq[tok] += 1
+    n_docs = len(chunks)
+    idf_map = {
+        tok: math.log((n_docs + 1) / (df + 1)) + 1.0
+        for tok, df in doc_freq.items()
+    }
+
+    scored: list[tuple[float, KnowledgeChunk]] = []
+    query_phrase = cleaned_query.lower()
+    for ch in chunks:
+        score = _lexical_score(query_tokens, query_phrase, ch.title, ch.content, idf_map)
+        if score >= threshold:
+            scored.append((score, ch))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    limit = max(1, min(12, top_k))
+    return [_serialize_chunk_hit(ch, score, "keyword") for score, ch in scored[:limit]]
+
+
 def retrieve_relevant_knowledge(
     db: Session,
     workspace_id: uuid.UUID,
@@ -337,13 +485,23 @@ def retrieve_relevant_knowledge(
     threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
     preferred_provider: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Semantic similarity search strictly scoped to one workspace.
+    """Workspace-isolated knowledge retrieval (semantic vectors when available, else lexical keyword search).
 
     Only compares vectors generated by the SAME (provider, model, dim) space.
-    Returns [] cleanly when no relevant context meets threshold or no embedding key is saved.
+    Never substitutes fake embeddings. Falls back to real lexical keyword scoring
+    when no embedding-capable API key is configured (e.g. XKIRO-only workspaces).
+    Returns [] cleanly when no relevant context meets threshold.
     """
     cleaned_query = (query or "").strip()
     if not cleaned_query:
+        return []
+
+    has_any = db.scalar(
+        select(KnowledgeChunk.id)
+        .where(KnowledgeChunk.workspace_id == workspace_id)
+        .limit(1)
+    )
+    if has_any is None:
         return []
 
     has_embedded = db.scalar(
@@ -355,7 +513,9 @@ def retrieve_relevant_knowledge(
         .limit(1)
     )
     if has_embedded is None:
-        return []
+        return _retrieve_lexical(
+            db, workspace_id, cleaned_query, top_k=top_k, threshold=threshold
+        )
 
     try:
         config = resolve_workspace_embedding_config(
@@ -363,7 +523,9 @@ def retrieve_relevant_knowledge(
         )
         query_vec = generate_embeddings(config, [cleaned_query])[0]
     except EmbeddingProviderError:
-        return []
+        return _retrieve_lexical(
+            db, workspace_id, cleaned_query, top_k=top_k, threshold=threshold
+        )
 
     candidates = list(
         db.scalars(
@@ -388,20 +550,7 @@ def retrieve_relevant_knowledge(
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     limit = max(1, min(12, top_k))
-    return [
-        {
-            "id": str(chunk.id),
-            "source_type": chunk.source_type,
-            "title": chunk.title,
-            "category": chunk.category,
-            "chunk_index": chunk.chunk_index,
-            "score": round(score, 4),
-            "content": chunk.content,
-            "document_id": str(chunk.document_id) if chunk.document_id else None,
-            "knowledge_item_id": str(chunk.knowledge_item_id) if chunk.knowledge_item_id else None,
-        }
-        for score, chunk in scored[:limit]
-    ]
+    return [_serialize_chunk_hit(ch, score, "semantic") for score, ch in scored[:limit]]
 
 
 def format_rag_context_block(chunks: list[dict[str, Any]], *, max_chars: int = 2400) -> str:
