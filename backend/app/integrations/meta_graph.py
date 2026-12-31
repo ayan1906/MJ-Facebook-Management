@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -20,6 +20,12 @@ REQUIRED_META_PERMISSIONS: dict[str, str] = {
 # pages stay connected without flipping to permission_missing until reconnected.
 POST_PUBLISH_META_PERMISSIONS: dict[str, str] = {
     "pages_manage_posts": "Create, edit, and publish posts on your Facebook Page",
+}
+
+# Optional insights scope requested during OAuth without breaking legacy pages
+# connected before Phase 3 analytics. Missing access surfaces as permission_missing.
+INSIGHTS_META_PERMISSIONS: dict[str, str] = {
+    "read_insights": "Read Facebook Page and post performance insights",
 }
 
 _TRANSIENT_ERROR_CODES = {1, 2, 4, 17, 32, 341, 613}
@@ -194,6 +200,7 @@ def build_meta_oauth_url(state: str) -> str:
     all_scopes = [
         *REQUIRED_META_PERMISSIONS.keys(),
         *POST_PUBLISH_META_PERMISSIONS.keys(),
+        *INSIGHTS_META_PERMISSIONS.keys(),
     ]
     params = {
         "client_id": settings.meta_app_id.strip(),
@@ -1070,6 +1077,531 @@ def list_facebook_page_scheduled_post_ids(
         if "_" in raw_id:
             ids.add(raw_id.split("_", 1)[1])
     return ids
+
+
+def _coerce_nonneg_int(value: Any) -> int | None:
+    """Return a non-negative integer or None (never coerces booleans or missing values to 0)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return None
+
+
+def _coerce_numeric(value: Any) -> int | float | None:
+    """Return an int/float scalar or None (rejects booleans, dicts, and strings)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    return None
+
+
+def _parse_insights_end_date(raw_end_time: Any) -> str | None:
+    """Convert Meta Insights end_time (07:00/08:00 UTC) to the YYYY-MM-DD reporting date."""
+    if not isinstance(raw_end_time, str) or not raw_end_time.strip():
+        return None
+    norm = raw_end_time.strip().replace("Z", "+00:00")
+    if len(norm) >= 5 and norm[-5] in {"+", "-"} and norm[-3] != ":":
+        norm = norm[:-2] + ":" + norm[-2:]
+    try:
+        dt = datetime.fromisoformat(norm).astimezone(timezone.utc)
+        return (dt - timedelta(hours=8, seconds=1)).date().isoformat()
+    except ValueError:
+        return None
+
+
+def _parse_insights_payload(
+    data: dict[str, Any],
+    requested_metrics: list[str],
+    *,
+    is_post_lifetime: bool = False,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Extract numeric insights metrics from a Meta /insights response without inventing zeros."""
+    parsed: dict[str, Any] = {m: None for m in requested_metrics}
+    reasons: dict[str, str] = {}
+    returned_names: set[str] = set()
+
+    for entry in data.get("data") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        returned_names.add(name)
+        raw_values = entry.get("values") or []
+        if not isinstance(raw_values, list) or not raw_values:
+            reasons[name] = "Meta returned no data for this metric in the requested period."
+            continue
+
+        if is_post_lifetime:
+            scalar = _coerce_numeric(
+                raw_values[0].get("value") if isinstance(raw_values[0], dict) else None
+            )
+            if scalar is None:
+                reasons[name] = "Meta returned an unavailable or non-numeric value for this metric."
+            else:
+                parsed[name] = scalar
+        else:
+            points: list[dict[str, Any]] = []
+            for pt in raw_values:
+                if not isinstance(pt, dict):
+                    continue
+                val = _coerce_numeric(pt.get("value"))
+                end_time = pt.get("end_time") if isinstance(pt.get("end_time"), str) else None
+                if val is None:
+                    continue
+                points.append(
+                    {
+                        "date": _parse_insights_end_date(end_time),
+                        "end_time": end_time,
+                        "value": val,
+                    }
+                )
+            if points:
+                parsed[name] = points
+            else:
+                reasons[name] = "Meta returned no numeric daily values for this metric."
+
+    for m in requested_metrics:
+        if m not in returned_names and m not in reasons:
+            reasons[m] = (
+                "Meta did not return this metric (it may be unavailable, below audience threshold, or unsupported on this Page)."
+            )
+    return parsed, reasons
+
+
+def fetch_page_profile_metrics(
+    fb_page_id: str,
+    page_access_token: str,
+) -> dict[str, Any]:
+    """Read-only fetch of Page followers_count, fan_count, name, link, and picture URL.
+
+    Missing fields are returned strictly as None (never substituted with 0).
+    """
+    cleaned_page_id = (fb_page_id or "").strip()
+    if not cleaned_page_id:
+        raise MetaGraphError("Facebook Page ID is missing.", category="invalid_request")
+    if not page_access_token:
+        raise MetaGraphError(
+            "Facebook Page access token is missing.",
+            category="needs_reauth",
+            is_auth_error=True,
+        )
+
+    url = f"{_graph_base_url()}/{cleaned_page_id}"
+    params = {
+        "fields": "id,name,followers_count,fan_count,link,picture{url}",
+        "access_token": page_access_token,
+    }
+    data = _get_json_with_retry(
+        url,
+        params,
+        "Failed to fetch Facebook Page profile metrics.",
+        retries=1,
+    )
+    pic_url = (
+        ((data.get("picture") or {}).get("data") or {}).get("url")
+        if isinstance(data.get("picture"), dict)
+        else None
+    )
+    return {
+        "fb_page_id": str(data.get("id") or cleaned_page_id),
+        "name": data.get("name") or None,
+        "followers_count": _coerce_nonneg_int(data.get("followers_count")),
+        "fan_count": _coerce_nonneg_int(data.get("fan_count")),
+        "link": data.get("link") or None,
+        "picture_url": pic_url or None,
+    }
+
+
+def _fetch_insights_with_probe(
+    object_id: str,
+    page_access_token: str,
+    metrics: list[str],
+    extra_params: dict[str, Any],
+    *,
+    is_post_lifetime: bool,
+    fallback_msg: str,
+) -> dict[str, Any]:
+    """Fetch /insights in batch; probe per metric if Meta rejects one with code 100.
+
+    Returns unavailable_reasons on code 100 or permission_missing (10/200/294)
+    instead of substituting 0. Re-raises auth, app_access_blocked, and transient errors.
+    """
+    cleaned_metrics = [str(m).strip() for m in metrics if str(m).strip()]
+    if not cleaned_metrics:
+        return {"metrics": {}, "unavailable_reasons": {}, "error": None}
+
+    url = f"{_graph_base_url()}/{object_id}/insights"
+    base_params = {**extra_params, "access_token": page_access_token}
+
+    try:
+        data = _get_json_with_retry(
+            url,
+            {**base_params, "metric": ",".join(cleaned_metrics)},
+            fallback_msg,
+            retries=1,
+        )
+        parsed, reasons = _parse_insights_payload(
+            data, cleaned_metrics, is_post_lifetime=is_post_lifetime
+        )
+        return {"metrics": parsed, "unavailable_reasons": reasons, "error": None}
+    except MetaGraphError as exc:
+        if exc.category == "permission_missing":
+            reason = str(exc) or "Missing required Meta permission (e.g. read_insights)."
+            return {
+                "metrics": {m: None for m in cleaned_metrics},
+                "unavailable_reasons": {m: reason for m in cleaned_metrics},
+                "error": {
+                    "category": exc.category,
+                    "code": exc.code,
+                    "subcode": exc.subcode,
+                    "message": reason,
+                },
+            }
+        if exc.category != "invalid_request":
+            raise
+        if len(cleaned_metrics) == 1:
+            m = cleaned_metrics[0]
+            return {
+                "metrics": {m: None},
+                "unavailable_reasons": {
+                    m: f"Unsupported or deprecated Meta metric '{m}': {exc}"
+                },
+                "error": None,
+            }
+
+    # Batch contained at least one invalid/deprecated metric; probe individually.
+    merged_metrics: dict[str, Any] = {}
+    merged_reasons: dict[str, str] = {}
+    for m in cleaned_metrics:
+        try:
+            data = _get_json_with_retry(
+                url,
+                {**base_params, "metric": m},
+                fallback_msg,
+                retries=1,
+            )
+            parsed, reasons = _parse_insights_payload(
+                data, [m], is_post_lifetime=is_post_lifetime
+            )
+            merged_metrics.update(parsed)
+            merged_reasons.update(reasons)
+        except MetaGraphError as exc:
+            if exc.category == "permission_missing":
+                reason = str(exc) or "Missing required Meta permission (e.g. read_insights)."
+                merged_metrics[m] = None
+                merged_reasons[m] = reason
+            elif exc.category == "invalid_request":
+                merged_metrics[m] = None
+                merged_reasons[m] = f"Unsupported or deprecated Meta metric '{m}': {exc}"
+            else:
+                raise
+    return {"metrics": merged_metrics, "unavailable_reasons": merged_reasons, "error": None}
+
+
+MAX_PAGE_INSIGHTS_WINDOW_DAYS = 90
+
+
+def _split_insights_date_windows(
+    since_dt: date,
+    until_dt: date,
+    *,
+    max_days: int = MAX_PAGE_INSIGHTS_WINDOW_DAYS,
+) -> list[tuple[date, date]]:
+    """Split [since_dt, until_dt) into contiguous windows <= max_days each."""
+    if until_dt <= since_dt:
+        return [(since_dt, until_dt)]
+    step = max(1, int(max_days))
+    windows: list[tuple[date, date]] = []
+    cur = since_dt
+    while cur < until_dt:
+        chunk_end = min(until_dt, cur + timedelta(days=step))
+        windows.append((cur, chunk_end))
+        cur = chunk_end
+    return windows
+
+
+def _parse_iso_date(raw: date | str) -> date | None:
+    if isinstance(raw, date):
+        return raw
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except ValueError:
+        return None
+
+
+def fetch_page_insights(
+    fb_page_id: str,
+    page_access_token: str,
+    *,
+    since_date: date | str,
+    until_date: date | str,
+    metrics: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Read-only GET /{fb_page_id}/insights with period=day, <=90-day chunking, and per-metric fallback."""
+    cleaned_page_id = (fb_page_id or "").strip()
+    if not cleaned_page_id:
+        raise MetaGraphError("Facebook Page ID is missing.", category="invalid_request")
+    if not page_access_token:
+        raise MetaGraphError(
+            "Facebook Page access token is missing.",
+            category="needs_reauth",
+            is_auth_error=True,
+        )
+
+    metric_list = list(metrics)
+    since_dt = _parse_iso_date(since_date)
+    until_dt = _parse_iso_date(until_date)
+    if since_dt is None or until_dt is None:
+        since_str = since_date.isoformat() if isinstance(since_date, date) else str(since_date).strip()
+        until_str = until_date.isoformat() if isinstance(until_date, date) else str(until_date).strip()
+        return _fetch_insights_with_probe(
+            cleaned_page_id,
+            page_access_token,
+            metric_list,
+            {"period": "day", "since": since_str, "until": until_str},
+            is_post_lifetime=False,
+            fallback_msg="Failed to fetch Facebook Page insights.",
+        )
+
+    windows = _split_insights_date_windows(since_dt, until_dt)
+    if len(windows) == 1:
+        return _fetch_insights_with_probe(
+            cleaned_page_id,
+            page_access_token,
+            metric_list,
+            {"period": "day", "since": since_dt.isoformat(), "until": until_dt.isoformat()},
+            is_post_lifetime=False,
+            fallback_msg="Failed to fetch Facebook Page insights.",
+        )
+
+    merged_by_date: dict[str, dict[str, dict[str, Any]]] = {m: {} for m in metric_list}
+    merged_reasons: dict[str, str] = {}
+    first_error: dict[str, Any] | None = None
+    succeeded_windows = 0
+    failed_windows: list[str] = []
+
+    for w_start, w_end in windows:
+        try:
+            chunk = _fetch_insights_with_probe(
+                cleaned_page_id,
+                page_access_token,
+                metric_list,
+                {"period": "day", "since": w_start.isoformat(), "until": w_end.isoformat()},
+                is_post_lifetime=False,
+                fallback_msg="Failed to fetch Facebook Page insights.",
+            )
+        except MetaGraphError as exc:
+            # Propagate fatal errors immediately when no earlier window succeeded.
+            if succeeded_windows == 0 and exc.category in ("needs_reauth", "app_access_blocked", "permission_missing"):
+                raise
+            failed_windows.append(f"{w_start.isoformat()}..{w_end.isoformat()}")
+            if first_error is None:
+                first_error = {
+                    "category": exc.category,
+                    "code": exc.code,
+                    "subcode": exc.subcode,
+                    "message": str(exc),
+                }
+            continue
+
+        chunk_err = chunk.get("error")
+        if chunk_err:
+            failed_windows.append(f"{w_start.isoformat()}..{w_end.isoformat()}")
+            if first_error is None:
+                first_error = chunk_err
+            if succeeded_windows == 0 and chunk_err.get("category") in ("permission_missing", "needs_reauth", "app_access_blocked"):
+                # Return early when the very first window hits a non-retryable access/auth failure.
+                return {
+                    "metrics": {m: None for m in metric_list},
+                    "unavailable_reasons": chunk.get("unavailable_reasons") or {m: str(chunk_err.get("message") or "Meta insights unavailable.") for m in metric_list},
+                    "error": chunk_err,
+                }
+            continue
+
+        succeeded_windows += 1
+        chunk_metrics = chunk.get("metrics") or {}
+        chunk_reasons = chunk.get("unavailable_reasons") or {}
+        for m in metric_list:
+            pts = chunk_metrics.get(m)
+            if isinstance(pts, list):
+                for pt in pts:
+                    if not isinstance(pt, dict):
+                        continue
+                    d = pt.get("date")
+                    if isinstance(d, str) and d and d not in merged_by_date[m]:
+                        merged_by_date[m][d] = pt
+            elif m in chunk_reasons and m not in merged_reasons:
+                merged_reasons[m] = chunk_reasons[m]
+
+    if succeeded_windows == 0 and first_error is not None:
+        return {
+            "metrics": {m: None for m in metric_list},
+            "unavailable_reasons": {
+                m: merged_reasons.get(m) or str(first_error.get("message") or "Failed to fetch Facebook Page insights.")
+                for m in metric_list
+            },
+            "error": first_error,
+        }
+
+    final_metrics: dict[str, Any] = {}
+    final_reasons: dict[str, str] = {}
+    partial_note = (
+        f"Partial insights data: failed for window(s) {', '.join(failed_windows)}. Missing days are omitted, not treated as 0."
+        if failed_windows
+        else None
+    )
+    for m in metric_list:
+        by_date = merged_by_date[m]
+        if by_date:
+            final_metrics[m] = [by_date[d] for d in sorted(by_date.keys())]
+            if partial_note:
+                final_reasons[m] = partial_note
+        else:
+            final_metrics[m] = None
+            final_reasons[m] = (
+                merged_reasons.get(m)
+                or partial_note
+                or "Meta did not return this metric in the requested period."
+            )
+
+    out_error = None
+    if failed_windows and first_error is not None:
+        out_error = {**first_error, "partial_failure": True, "failed_windows": failed_windows}
+
+    return {"metrics": final_metrics, "unavailable_reasons": final_reasons, "error": out_error}
+
+
+def fetch_page_published_posts(
+    fb_page_id: str,
+    page_access_token: str,
+    *,
+    since_ts: int | None = None,
+    until_ts: int | None = None,
+    limit: int = 50,
+    max_pages: int = 5,
+) -> list[dict[str, Any]]:
+    """Read-only GET /{fb_page_id}/published_posts with bounded pagination.
+
+    Returns reactions/comments/shares strictly as None when omitted by Meta (never 0).
+    """
+    cleaned_page_id = (fb_page_id or "").strip()
+    if not cleaned_page_id:
+        raise MetaGraphError("Facebook Page ID is missing.", category="invalid_request")
+    if not page_access_token:
+        raise MetaGraphError(
+            "Facebook Page access token is missing.",
+            category="needs_reauth",
+            is_auth_error=True,
+        )
+
+    url: str | None = f"{_graph_base_url()}/{cleaned_page_id}/published_posts"
+    params: dict[str, Any] | None = {
+        "fields": (
+            "id,message,story,created_time,permalink_url,full_picture,"
+            "attachments{media_type,type,url},shares,"
+            "reactions.summary(total_count).limit(0),"
+            "comments.summary(total_count).limit(0)"
+        ),
+        "limit": max(1, min(int(limit), 100)),
+        "access_token": page_access_token,
+    }
+    if since_ts is not None:
+        params["since"] = int(since_ts)
+    if until_ts is not None:
+        params["until"] = int(until_ts)
+
+    page_cap = max(1, min(int(max_pages), 10))
+    posts: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    page_num = 0
+
+    while url and page_num < page_cap:
+        if url in seen_urls or not url.startswith("https://graph.facebook.com/"):
+            break
+        seen_urls.add(url)
+        page_num += 1
+
+        data = _get_json_with_retry(
+            url,
+            params,
+            "Failed to fetch published posts from Facebook.",
+            retries=1,
+        )
+        for item in data.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            post_id = str(item.get("id") or "").strip()
+            if not post_id:
+                continue
+            shares_obj = item.get("shares")
+            reactions_obj = item.get("reactions")
+            comments_obj = item.get("comments")
+            posts.append(
+                {
+                    "id": post_id,
+                    "message": item.get("message") or None,
+                    "story": item.get("story") or None,
+                    "created_time": item.get("created_time") or None,
+                    "permalink_url": item.get("permalink_url") or None,
+                    "full_picture": item.get("full_picture") or None,
+                    "attachments": item.get("attachments") if isinstance(item.get("attachments"), dict) else None,
+                    "shares_count": (
+                        _coerce_nonneg_int(shares_obj.get("count"))
+                        if isinstance(shares_obj, dict)
+                        else None
+                    ),
+                    "reactions_count": (
+                        _coerce_nonneg_int((reactions_obj.get("summary") or {}).get("total_count"))
+                        if isinstance(reactions_obj, dict) and isinstance(reactions_obj.get("summary"), dict)
+                        else None
+                    ),
+                    "comments_count": (
+                        _coerce_nonneg_int((comments_obj.get("summary") or {}).get("total_count"))
+                        if isinstance(comments_obj, dict) and isinstance(comments_obj.get("summary"), dict)
+                        else None
+                    ),
+                }
+            )
+        next_url = (data.get("paging") or {}).get("next") if isinstance(data.get("paging"), dict) else None
+        url = str(next_url).strip() if next_url else None
+        params = None  # paging.next already includes query params
+
+    return posts
+
+
+def fetch_post_insights(
+    meta_post_id: str,
+    page_access_token: str,
+    metrics: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Read-only GET /{meta_post_id}/insights with graceful per-metric fallback (never returns 0 for missing)."""
+    cleaned_post_id = (meta_post_id or "").strip()
+    if not cleaned_post_id:
+        raise MetaGraphError("Meta post ID is missing.", category="invalid_request")
+    if not page_access_token:
+        raise MetaGraphError(
+            "Facebook Page access token is missing.",
+            category="needs_reauth",
+            is_auth_error=True,
+        )
+
+    res = _fetch_insights_with_probe(
+        cleaned_post_id,
+        page_access_token,
+        list(metrics),
+        {},
+        is_post_lifetime=True,
+        fallback_msg="Failed to fetch Facebook post insights.",
+    )
+    return {
+        "meta_post_id": cleaned_post_id,
+        **res,
+    }
 
 
 

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   Area,
@@ -15,6 +15,7 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Download,
   Inbox,
@@ -28,12 +29,28 @@ import {
 } from 'lucide-react'
 import EmptyState from '../components/EmptyState'
 import PageHeader from '../components/PageHeader'
+import PagePostAnalyticsPanel from '../components/PagePostAnalyticsPanel'
 import StatCard from '../components/StatCard'
 import StatusBadge from '../components/StatusBadge'
+import Tabs from '../components/Tabs'
 import { TableSkeleton } from '../components/TableSkeleton'
 import { useAuth } from '../hooks/useAuth'
 import { STALE_TIME } from '../lib/queryClient'
 import { analyticsApi } from '../services/analyticsApi'
+
+const ANALYTICS_TABS = [
+  { id: 'workspace', label: 'Workspace Activity' },
+  { id: 'pages', label: 'Facebook Page Overview' },
+  { id: 'posts', label: 'Post Performance' },
+  { id: 'top', label: 'Top Performing Posts' },
+]
+
+const EXPORT_SCOPES = [
+  { id: 'workspace', label: 'Workspace Activity CSV', desc: 'Comments, Messenger, automation & leads' },
+  { id: 'pages', label: 'Page Summary CSV', desc: 'Page insights, deltas & daily trends' },
+  { id: 'posts', label: 'Post Performance CSV', desc: 'Post metrics, best & worst rankings' },
+  { id: 'full', label: 'Full Report CSV', desc: 'Combined workspace, pages & posts report' },
+]
 
 function formatDuration(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return '—'
@@ -89,14 +106,35 @@ function formatApiError(err, fallback) {
 
 export default function AnalyticsReportsPage() {
   const { user } = useAuth()
+  const [activeTab, setActiveTab] = useState('workspace')
   const [range, setRange] = useState('7d')
   const [customFrom, setCustomFrom] = useState('')
   const [customTo, setCustomTo] = useState('')
   const [groupBy, setGroupBy] = useState('daily')
   const [pageId, setPageId] = useState('all')
-  const [exporting, setExporting] = useState(false)
+  const [exportingScope, setExportingScope] = useState('')
+  const [exportMenuOpen, setExportMenuOpen] = useState(false)
   const [exportNotice, setExportNotice] = useState('')
   const [exportError, setExportError] = useState('')
+  const exportMenuRef = useRef(null)
+
+  useEffect(() => {
+    if (!exportMenuOpen) return undefined
+    function handlePointerDown(e) {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target)) {
+        setExportMenuOpen(false)
+      }
+    }
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') setExportMenuOpen(false)
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [exportMenuOpen])
 
   const customReady = range !== 'custom' || (Boolean(customFrom) && Boolean(customTo) && customFrom <= customTo)
 
@@ -116,16 +154,25 @@ export default function AnalyticsReportsPage() {
     refetchOnWindowFocus: true,
   })
 
-  async function handleExportCsv() {
+  async function handleExportCsv(scope = 'workspace') {
+    setExportMenuOpen(false)
     if (!customReady) {
       setExportError('Select a valid start and end date before exporting.')
       return
     }
-    setExporting(true)
+    setExportingScope(scope)
     setExportError('')
     setExportNotice('')
     try {
-      const { blob, filename } = await analyticsApi.exportCsv(queryParams)
+      const exportParams = {
+        range,
+        scope,
+        ...(scope === 'workspace' || scope === 'full' ? { group_by: groupBy } : {}),
+        ...(range === 'custom' && customFrom ? { date_from: customFrom } : {}),
+        ...(range === 'custom' && customTo ? { date_to: customTo } : {}),
+        ...(pageId !== 'all' ? { page_id: pageId } : {}),
+      }
+      const { blob, filename } = await analyticsApi.exportCsv(exportParams)
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
@@ -137,7 +184,7 @@ export default function AnalyticsReportsPage() {
     } catch (err) {
       setExportError(await formatBlobOrApiError(err, 'Unable to export CSV report right now.'))
     } finally {
-      setExporting(false)
+      setExportingScope('')
     }
   }
 
@@ -171,11 +218,13 @@ export default function AnalyticsReportsPage() {
     Number(ov.failed_replies ?? 0) > 0 ||
     Number(ov.leads_captured ?? 0) > 0
 
+  const exporting = Boolean(exportingScope)
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Analytics & Reports"
-        subtitle="Workspace engagement, automation outcomes, AI vs Auto replies, and captured leads (Asia/Dhaka timezone)."
+        subtitle="Workspace engagement, automation outcomes, Facebook Page insights, and post performance (Asia/Dhaka timezone)."
         action={
           <div className="flex flex-wrap items-center gap-2">
             <span
@@ -188,27 +237,62 @@ export default function AnalyticsReportsPage() {
             >
               Asia/Dhaka
             </span>
-            <button
-              type="button"
-              onClick={() => analyticsQuery.refetch()}
-              disabled={!customReady || analyticsQuery.isFetching}
-              className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Refresh</span>
-            </button>
-            <button
-              type="button"
-              disabled={exporting || !customReady}
-              onClick={handleExportCsv}
-              className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{exporting ? 'Exporting...' : 'Export CSV'}</span>
-            </button>
+            {activeTab === 'workspace' && (
+              <button
+                type="button"
+                onClick={() => analyticsQuery.refetch()}
+                disabled={!customReady || analyticsQuery.isFetching}
+                className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${analyticsQuery.isFetching ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>Refresh</span>
+              </button>
+            )}
+            <div ref={exportMenuRef} className="relative">
+              <button
+                type="button"
+                disabled={exporting || !customReady}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+                className="mj-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{exporting ? 'Exporting...' : 'Export CSV'}</span>
+                <ChevronDown className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />
+              </button>
+              {exportMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="CSV export options"
+                  className="mj-surface absolute right-0 z-40 mt-1.5 w-64 rounded-xl p-1.5"
+                  style={{ boxShadow: 'var(--shadow-elevated)', borderColor: 'var(--border-strong)' }}
+                >
+                  {EXPORT_SCOPES.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleExportCsv(item.id)}
+                      className="w-full rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                    >
+                      <p className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {item.label}
+                      </p>
+                      <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {item.desc}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         }
       />
+
+      {/* Top-level Section Tabs */}
+      <Tabs tabs={ANALYTICS_TABS} activeTab={activeTab} onChange={setActiveTab} />
 
       {exportNotice && (
         <div
@@ -289,16 +373,18 @@ export default function AnalyticsReportsPage() {
               />
             </>
           )}
-          <select
-            value={groupBy}
-            onChange={(e) => setGroupBy(e.target.value)}
-            aria-label="Chart granularity"
-            className="mj-input rounded-lg px-2.5 py-1.5 text-xs"
-          >
-            <option value="daily">Daily</option>
-            <option value="weekly">Weekly</option>
-            <option value="monthly">Monthly</option>
-          </select>
+          {activeTab === 'workspace' && (
+            <select
+              value={groupBy}
+              onChange={(e) => setGroupBy(e.target.value)}
+              aria-label="Chart granularity"
+              className="mj-input rounded-lg px-2.5 py-1.5 text-xs"
+            >
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+            </select>
+          )}
           <select
             value={pageId}
             onChange={(e) => setPageId(e.target.value)}
@@ -315,7 +401,19 @@ export default function AnalyticsReportsPage() {
         </div>
       </div>
 
-      {range === 'custom' && !customReady && (
+      {activeTab !== 'workspace' ? (
+        <PagePostAnalyticsPanel
+          section={activeTab}
+          userId={user?.id}
+          range={range}
+          customFrom={customFrom}
+          customTo={customTo}
+          customReady={customReady}
+          pageId={pageId}
+        />
+      ) : (
+        <>
+          {range === 'custom' && !customReady && (
         <div
           role={customFrom && customTo && customFrom > customTo ? 'alert' : 'status'}
           className="rounded-xl border px-4 py-3 text-xs"
@@ -833,6 +931,8 @@ export default function AnalyticsReportsPage() {
               </div>
             </section>
           )}
+        </>
+      )}
         </>
       )}
     </div>
