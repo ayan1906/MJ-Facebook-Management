@@ -198,15 +198,23 @@ def resolve_effective_plan(
     workspace_id: uuid.UUID,
     *,
     now: Optional[datetime] = None,
+    commit_expiry: bool = True,
 ) -> tuple[Optional[SubscriptionPlan], Optional[WorkspaceSubscription]]:
     """Resolve the workspace's active plan after lazily expiring due subscriptions.
 
     - Expired paid subscriptions NEVER retain paid limits.
     - Pending/rejected payments are ignored.
     - When no active subscription exists, falls back to the active 'free' plan row.
+    - Pass commit_expiry=False when called inside a transaction holding a FOR UPDATE lock
+      so lazy expiry does not commit early and release the row lock.
     """
     ref_now = ensure_utc(now) if now is not None else datetime.now(timezone.utc)
-    expire_due_subscriptions(db, workspace_id=workspace_id, now=ref_now, commit=True)
+    expire_due_subscriptions(
+        db,
+        workspace_id=workspace_id,
+        now=ref_now,
+        commit=commit_expiry,
+    )
 
     active = get_active_subscription(db, workspace_id, expire_if_due=False, now=ref_now)
     if active is not None and active.plan is not None:
@@ -334,13 +342,19 @@ def check_usage_limit(
     *,
     increment: int = 1,
     now: Optional[datetime] = None,
+    commit_expiry: bool = True,
 ) -> Optional[LimitCheckResult]:
     """Evaluate a workspace's limit without raising.
 
     Returns None only when no SubscriptionPlan catalog exists in the database
     (e.g., legacy unseeded unit-test SQLite databases).
     """
-    plan, active_sub = resolve_effective_plan(db, workspace_id, now=now)
+    plan, active_sub = resolve_effective_plan(
+        db,
+        workspace_id,
+        now=now,
+        commit_expiry=commit_expiry,
+    )
     if plan is None:
         return None
 
@@ -380,9 +394,17 @@ def enforce_usage_limit(
     *,
     increment: int = 1,
     now: Optional[datetime] = None,
+    commit_expiry: bool = True,
 ) -> Optional[LimitCheckResult]:
     """Check and enforce a workspace's subscription limit server-side."""
-    result = check_usage_limit(db, workspace_id, metric, increment=increment, now=now)
+    result = check_usage_limit(
+        db,
+        workspace_id,
+        metric,
+        increment=increment,
+        now=now,
+        commit_expiry=commit_expiry,
+    )
     if result is not None and not result.allowed:
         raise SubscriptionLimitExceededError(
             metric=result.metric,

@@ -4,8 +4,19 @@ export const scheduledPostsApi = {
   list: (params = {}, options = {}) =>
     apiClient.get('/api/v1/scheduled-posts', { params, ...options }).then((r) => r.data),
 
+  get: (postId, options = {}) =>
+    apiClient.get(`/api/v1/scheduled-posts/${postId}`, options).then((r) => r.data),
+
   create: (payload) =>
     apiClient.post('/api/v1/scheduled-posts', payload).then((r) => r.data),
+
+  duplicate: (postId, idempotencyKey) =>
+    apiClient
+      .post(
+        `/api/v1/scheduled-posts/${postId}/duplicate`,
+        idempotencyKey ? { idempotency_key: idempotencyKey } : undefined,
+      )
+      .then((r) => r.data),
 
   publishNow: (payload) =>
     apiClient.post('/api/v1/scheduled-posts/publish-now', payload).then((r) => r.data),

@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any, Optional
@@ -128,6 +128,33 @@ def _classify_media_url(url: Optional[str]) -> tuple[Optional[str], Optional[str
     return None, cleaned
 
 
+def _derive_post_type(media_url: Optional[str]) -> str:
+    """Return normalized post type ('image', 'link', or 'text') from media_url."""
+    image_url, link_url = _classify_media_url(media_url)
+    if image_url:
+        return "image"
+    if link_url:
+        return "link"
+    return "text"
+
+
+def _parse_date_boundary(raw: str, *, end_of_day: bool) -> datetime:
+    """Parse YYYY-MM-DD in Asia/Dhaka timezone and return UTC boundary datetime."""
+    cleaned = (raw or "").strip()
+    try:
+        parsed = datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Date filters must use YYYY-MM-DD format.",
+        ) from exc
+    if end_of_day:
+        dt_dhaka = parsed.replace(hour=23, minute=59, second=59, microsecond=999999, tzinfo=DHAKA_TZ)
+    else:
+        dt_dhaka = parsed.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=DHAKA_TZ)
+    return dt_dhaka.astimezone(timezone.utc)
+
+
 class ScheduledPostCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -135,7 +162,7 @@ class ScheduledPostCreate(BaseModel):
     content: str = Field(min_length=1, max_length=5000)
     media_url: Optional[str] = Field(default=None, max_length=500)
     facebook_page_id: Optional[uuid.UUID] = None
-    scheduled_for: datetime
+    scheduled_for: Optional[datetime] = None
     status: str = Field(default="scheduled", max_length=24)
 
 
@@ -172,6 +199,7 @@ class PublishMediaNowRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     facebook_page_id: uuid.UUID
+    draft_id: Optional[uuid.UUID] = None
     title: Optional[str] = Field(default=None, max_length=160)
     content: str = Field(default="", max_length=5000)
     filename: str = Field(min_length=1, max_length=180)
@@ -179,6 +207,12 @@ class PublishMediaNowRequest(BaseModel):
     media_base64: str = Field(min_length=1)
     scheduled_for: Optional[datetime] = None
     status: Optional[str] = Field(default="published", max_length=24)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+
+
+class DuplicatePostRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
@@ -311,6 +345,29 @@ def _existing_idempotent_response(
     )
 
 
+def _existing_duplicate_idempotent_response(
+    db: Session,
+    workspace_id: uuid.UUID,
+    idempotency_key: str,
+) -> Optional[dict[str, Any]]:
+    existing = db.scalar(
+        select(ScheduledPost)
+        .options(
+            joinedload(ScheduledPost.facebook_page),
+            joinedload(ScheduledPost.created_by),
+        )
+        .where(
+            ScheduledPost.workspace_id == workspace_id,
+            ScheduledPost.idempotency_key == idempotency_key,
+        )
+    )
+    if existing is None:
+        return None
+    out = _serialize_scheduled_post(existing)
+    out["idempotent_replay"] = True
+    return out
+
+
 def _validate_page_for_publish(page: FacebookPage) -> str:
     """Validate that a connected Page can publish posts and return its decrypted token."""
     if not page.is_connected or page.connection_status == "disconnected":
@@ -349,11 +406,11 @@ def _validate_media_url(raw: Optional[str]) -> Optional[str]:
     cleaned = raw.strip()
     if not cleaned:
         return None
-    lower = cleaned.lower()
-    if not (lower.startswith("https://") or lower.startswith("http://")):
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="media_url must start with http:// or https://.",
+            detail="media_url must be a valid http:// or https:// URL.",
         )
     return cleaned
 
@@ -380,15 +437,21 @@ def _verify_page_ownership(
 
 
 def _serialize_scheduled_post(post: ScheduledPost) -> dict[str, Any]:
+    creator = getattr(post, "created_by", None)
+    created_by_name = None
+    if creator is not None:
+        created_by_name = (creator.full_name or "").strip() or creator.email
     return {
         "id": str(post.id),
         "workspace_id": str(post.workspace_id),
         "facebook_page_id": str(post.facebook_page_id) if post.facebook_page_id else None,
         "page_name": post.facebook_page.name if post.facebook_page is not None else None,
         "created_by_user_id": str(post.created_by_user_id) if post.created_by_user_id else None,
+        "created_by_name": created_by_name,
         "title": post.title,
         "content": post.content,
         "media_url": post.media_url,
+        "post_type": _derive_post_type(post.media_url),
         "scheduled_for": ensure_utc(post.scheduled_for).isoformat() if post.scheduled_for else None,
         "status": post.status,
         "error_message": post.error_message,
@@ -457,26 +520,34 @@ def list_scheduled_posts(
     status_filter: Optional[str] = Query(default=None, alias="status"),
     facebook_page_id: Optional[uuid.UUID] = Query(default=None),
     search: Optional[str] = Query(default=None, max_length=120),
+    date_from: Optional[str] = Query(default=None, max_length=16),
+    date_to: Optional[str] = Query(default=None, max_length=16),
+    sort: Optional[str] = Query(default=None, max_length=16),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """List scheduled posts strictly scoped to the authenticated workspace."""
-    _sync_due_native_scheduled_posts(db, current_user.workspace_id)
+    normalized_status = status_filter.strip().lower() if status_filter else None
+    if normalized_status != "draft":
+        _sync_due_native_scheduled_posts(db, current_user.workspace_id)
+
     stmt = (
         select(ScheduledPost)
-        .options(joinedload(ScheduledPost.facebook_page))
+        .options(
+            joinedload(ScheduledPost.facebook_page),
+            joinedload(ScheduledPost.created_by),
+        )
         .where(ScheduledPost.workspace_id == current_user.workspace_id)
     )
-    if status_filter and status_filter.strip().lower() != "all":
-        st = status_filter.strip().lower()
-        if st not in SCHEDULED_POST_STATUSES:
+    if normalized_status and normalized_status != "all":
+        if normalized_status not in SCHEDULED_POST_STATUSES:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid status filter. Use one of: {', '.join(SCHEDULED_POST_STATUSES)}.",
             )
-        stmt = stmt.where(ScheduledPost.status == st)
+        stmt = stmt.where(ScheduledPost.status == normalized_status)
     if facebook_page_id is not None:
         stmt = stmt.where(ScheduledPost.facebook_page_id == facebook_page_id)
     if search and search.strip():
@@ -488,10 +559,29 @@ def list_scheduled_posts(
             )
         )
 
+    date_col = ScheduledPost.updated_at if normalized_status == "draft" else ScheduledPost.scheduled_for
+    if date_from and date_from.strip():
+        stmt = stmt.where(date_col >= _parse_date_boundary(date_from, end_of_day=False))
+    if date_to and date_to.strip():
+        stmt = stmt.where(date_col <= _parse_date_boundary(date_to, end_of_day=True))
+
+    sort_key = (sort or "").strip().lower()
+    if sort_key and sort_key not in ("newest", "oldest"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid sort option. Use 'newest' or 'oldest'.",
+        )
+    if sort_key == "newest":
+        order_clauses = (date_col.desc(), ScheduledPost.created_at.desc())
+    elif sort_key == "oldest":
+        order_clauses = (date_col.asc(), ScheduledPost.created_at.asc())
+    else:
+        order_clauses = (ScheduledPost.scheduled_for.asc(), ScheduledPost.created_at.desc())
+
     total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
     rows = list(
         db.scalars(
-            stmt.order_by(ScheduledPost.scheduled_for.asc(), ScheduledPost.created_at.desc())
+            stmt.order_by(*order_clauses)
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).all()
@@ -513,7 +603,10 @@ def get_scheduled_post(
     """Return one scheduled post strictly scoped to the authenticated workspace."""
     post = db.scalar(
         select(ScheduledPost)
-        .options(joinedload(ScheduledPost.facebook_page))
+        .options(
+            joinedload(ScheduledPost.facebook_page),
+            joinedload(ScheduledPost.created_by),
+        )
         .where(
             ScheduledPost.id == post_id,
             ScheduledPost.workspace_id == current_user.workspace_id,
@@ -533,7 +626,7 @@ def create_scheduled_post(
     ctx: WorkspaceRoleContext = Depends(require_post_editor),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Create a scheduled post, atomically enforcing MONTHLY_POST_LIMIT_REACHED."""
+    """Create a scheduled post or draft, atomically enforcing MONTHLY_POST_LIMIT_REACHED."""
     post_status = (payload.status or "scheduled").strip().lower()
     if post_status not in CREATE_ALLOWED_STATUSES:
         raise HTTPException(
@@ -548,7 +641,16 @@ def create_scheduled_post(
         )
     cleaned_title = (payload.title or "").strip() or None
     cleaned_media = _validate_media_url(payload.media_url)
-    scheduled_for_utc = _validate_scheduled_for_future(payload.scheduled_for)
+    if payload.scheduled_for is None:
+        if post_status == "draft":
+            scheduled_for_utc = datetime.now(timezone.utc) + timedelta(days=1)
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Scheduled time is required for scheduled posts.",
+            )
+    else:
+        scheduled_for_utc = _validate_scheduled_for_future(payload.scheduled_for)
 
     page = _verify_page_ownership(db, ctx.workspace_id, payload.facebook_page_id)
 
@@ -560,7 +662,13 @@ def create_scheduled_post(
     )
 
     try:
-        enforce_usage_limit(db, ctx.workspace_id, "scheduled_posts", increment=1)
+        enforce_usage_limit(
+            db,
+            ctx.workspace_id,
+            "scheduled_posts",
+            increment=1,
+            commit_expiry=False,
+        )
     except SubscriptionLimitExceededError as exc:
         db.rollback()
         raise HTTPException(
@@ -584,10 +692,122 @@ def create_scheduled_post(
     # Atomically consume monthly scheduled_posts quota in the exact same transaction.
     increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
     db.commit()
-    db.refresh(post)
-    if page is not None:
-        post.facebook_page = page
+    post = db.scalar(
+        select(ScheduledPost)
+        .options(
+            joinedload(ScheduledPost.facebook_page),
+            joinedload(ScheduledPost.created_by),
+        )
+        .where(ScheduledPost.id == post.id)
+    )
+    assert post is not None
     return _serialize_scheduled_post(post)
+
+
+@router.post("/{post_id}/duplicate", status_code=status.HTTP_201_CREATED)
+def duplicate_scheduled_post(
+    post_id: uuid.UUID,
+    payload: Optional[DuplicatePostRequest] = None,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    ctx: WorkspaceRoleContext = Depends(require_post_editor),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Duplicate an existing post or draft as a new workspace-scoped draft.
+
+    Supports optional `idempotency_key` (JSON body or `Idempotency-Key` header)
+    backed by `uq_scheduled_posts_ws_idempotency_key` so retries never create
+    multiple copies or consume quota more than once.
+    """
+    idem_key = _normalize_idempotency_key(
+        payload.idempotency_key if payload is not None else None,
+        idempotency_key_header,
+    )
+    if idem_key:
+        replay = _existing_duplicate_idempotent_response(db, ctx.workspace_id, idem_key)
+        if replay is not None:
+            return replay
+
+    source = db.scalar(
+        select(ScheduledPost).where(
+            ScheduledPost.id == post_id,
+            ScheduledPost.workspace_id == ctx.workspace_id,
+        )
+    )
+    if source is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Draft not found.",
+        )
+
+    page = _verify_page_ownership(db, ctx.workspace_id, source.facebook_page_id)
+
+    db.scalar(
+        select(Workspace.id)
+        .where(Workspace.id == ctx.workspace_id)
+        .with_for_update()
+    )
+    if idem_key:
+        replay = _existing_duplicate_idempotent_response(db, ctx.workspace_id, idem_key)
+        if replay is not None:
+            return replay
+
+    try:
+        enforce_usage_limit(
+            db,
+            ctx.workspace_id,
+            "scheduled_posts",
+            increment=1,
+            commit_expiry=False,
+        )
+    except SubscriptionLimitExceededError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail=exc.to_payload(),
+        ) from exc
+
+    base_title = (source.title or "").strip()
+    copy_title = f"{base_title[:153]} (Copy)" if base_title else "Untitled Draft (Copy)"
+    now_utc = datetime.now(timezone.utc)
+    default_future = now_utc + timedelta(days=1)
+    source_sched = ensure_utc(source.scheduled_for) if source.scheduled_for else None
+    next_sched = source_sched if (source_sched and source_sched > now_utc) else default_future
+
+    copy_post = ScheduledPost(
+        workspace_id=ctx.workspace_id,
+        facebook_page_id=page.id if page is not None else None,
+        created_by_user_id=ctx.user_id,
+        title=copy_title[:160],
+        content=source.content,
+        media_url=source.media_url,
+        scheduled_for=next_sched,
+        status="draft",
+        idempotency_key=idem_key,
+        attempt_count=0,
+    )
+    db.add(copy_post)
+    try:
+        db.flush()
+        increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idem_key:
+            replay = _existing_duplicate_idempotent_response(db, ctx.workspace_id, idem_key)
+            if replay is not None:
+                return replay
+        raise
+
+    copy_post = db.scalar(
+        select(ScheduledPost)
+        .options(
+            joinedload(ScheduledPost.facebook_page),
+            joinedload(ScheduledPost.created_by),
+        )
+        .where(ScheduledPost.id == copy_post.id)
+    )
+    assert copy_post is not None
+    return _serialize_scheduled_post(copy_post)
 
 
 @router.post("/publish-now", status_code=status.HTTP_201_CREATED)
@@ -633,7 +853,13 @@ def publish_post_now(
         .with_for_update()
     )
     try:
-        enforce_usage_limit(db, ctx.workspace_id, "scheduled_posts", increment=1)
+        enforce_usage_limit(
+            db,
+            ctx.workspace_id,
+            "scheduled_posts",
+            increment=1,
+            commit_expiry=False,
+        )
     except SubscriptionLimitExceededError as exc:
         db.rollback()
         raise HTTPException(
@@ -809,46 +1035,112 @@ def publish_media_post_now(
         )
     page_token = _validate_page_for_publish(page)
 
-    db.scalar(
-        select(Workspace.id)
-        .where(Workspace.id == ctx.workspace_id)
-        .with_for_update()
-    )
-    try:
-        enforce_usage_limit(db, ctx.workspace_id, "scheduled_posts", increment=1)
-    except SubscriptionLimitExceededError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=exc.http_status,
-            detail=exc.to_payload(),
-        ) from exc
-
+    promoting_draft = payload.draft_id is not None
     post: Optional[ScheduledPost] = None
-    if idem_key:
-        post = ScheduledPost(
-            workspace_id=ctx.workspace_id,
-            facebook_page_id=page.id,
-            created_by_user_id=ctx.user_id,
-            title=(payload.title or "").strip() or None,
-            content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
-            media_url=None,
-            scheduled_for=scheduled_for_utc,
-            status="publishing",
-            locked_at=now,
-            locked_by=f"api-media-{uuid.uuid4().hex[:8]}",
-            attempt_count=1,
-            idempotency_key=idem_key,
+    if promoting_draft:
+        draft = db.scalar(
+            select(ScheduledPost).where(
+                ScheduledPost.id == payload.draft_id,
+                ScheduledPost.workspace_id == ctx.workspace_id,
+            )
         )
-        db.add(post)
+        if draft is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Draft not found.",
+            )
+        if draft.status != "draft" or draft.meta_post_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Only unpublished drafts can be promoted with a new media upload.",
+            )
+        claim_values: dict[str, Any] = {
+            "status": "publishing",
+            "locked_at": now,
+            "locked_by": f"api-media-{uuid.uuid4().hex[:8]}",
+            "next_retry_at": None,
+            "attempt_count": ScheduledPost.attempt_count + 1,
+        }
+        if idem_key:
+            claim_values["idempotency_key"] = idem_key
         try:
+            claim_res = db.execute(
+                update(ScheduledPost)
+                .where(
+                    ScheduledPost.id == payload.draft_id,
+                    ScheduledPost.workspace_id == ctx.workspace_id,
+                    ScheduledPost.status == "draft",
+                    ScheduledPost.meta_post_id.is_(None),
+                )
+                .values(**claim_values)
+                .execution_options(synchronize_session=False)
+            )
             db.commit()
-            db.refresh(post)
         except IntegrityError:
             db.rollback()
-            replay = _existing_idempotent_response(db, ctx.workspace_id, idem_key)
-            if replay is not None:
-                return replay
+            if idem_key:
+                replay = _existing_idempotent_response(db, ctx.workspace_id, idem_key)
+                if replay is not None:
+                    return replay
             raise
+        if int(claim_res.rowcount or 0) != 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This draft is already being published or has already been published.",
+            )
+        post = db.scalar(
+            select(ScheduledPost).where(
+                ScheduledPost.id == payload.draft_id,
+                ScheduledPost.workspace_id == ctx.workspace_id,
+            )
+        )
+        assert post is not None
+    else:
+        db.scalar(
+            select(Workspace.id)
+            .where(Workspace.id == ctx.workspace_id)
+            .with_for_update()
+        )
+        try:
+            enforce_usage_limit(
+                db,
+                ctx.workspace_id,
+                "scheduled_posts",
+                increment=1,
+                commit_expiry=False,
+            )
+        except SubscriptionLimitExceededError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=exc.http_status,
+                detail=exc.to_payload(),
+            ) from exc
+
+        if idem_key:
+            post = ScheduledPost(
+                workspace_id=ctx.workspace_id,
+                facebook_page_id=page.id,
+                created_by_user_id=ctx.user_id,
+                title=(payload.title or "").strip() or None,
+                content=cleaned_content or f"({media_kind.capitalize()} post: {safe_name})",
+                media_url=None,
+                scheduled_for=scheduled_for_utc,
+                status="publishing",
+                locked_at=now,
+                locked_by=f"api-media-{uuid.uuid4().hex[:8]}",
+                attempt_count=1,
+                idempotency_key=idem_key,
+            )
+            db.add(post)
+            try:
+                db.commit()
+                db.refresh(post)
+            except IntegrityError:
+                db.rollback()
+                replay = _existing_idempotent_response(db, ctx.workspace_id, idem_key)
+                if replay is not None:
+                    return replay
+                raise
 
     meta_post_id: Optional[str] = None
     hosted_media_url: Optional[str] = None
@@ -871,7 +1163,10 @@ def publish_media_post_now(
         meta_post_id = result.get("meta_post_id")
         hosted_media_url = (result.get("media_url") or "").strip()[:500] or None
     except MetaGraphError as exc:
-        post_status = "needs_review" if exc.category == "ambiguous_timeout" else "failed"
+        if exc.category == "ambiguous_timeout":
+            post_status = "needs_review"
+        else:
+            post_status = "draft" if promoting_draft else "failed"
         published_at = None
         error_message = str(exc)
     except Exception:
@@ -899,6 +1194,25 @@ def publish_media_post_now(
         )
         db.add(post)
         db.flush()
+    elif promoting_draft:
+        if post_status in ("published", "scheduled"):
+            post.facebook_page_id = page.id
+            post.title = (payload.title or "").strip() or None
+            post.content = cleaned_content or f"({media_kind.capitalize()} post: {safe_name})"
+            post.media_url = hosted_media_url
+            post.scheduled_for = scheduled_for_utc
+            post.published_at = published_at
+            post.meta_post_id = meta_post_id
+            post.error_message = None
+        else:
+            # Preserve original draft content/media/schedule safely on failure.
+            post.error_message = error_message
+            if post_status == "draft":
+                post.idempotency_key = None
+        post.status = post_status
+        post.next_retry_at = None
+        post.locked_at = None
+        post.locked_by = None
     else:
         post.media_url = hosted_media_url
         post.status = post_status
@@ -909,7 +1223,7 @@ def publish_media_post_now(
         post.locked_at = None
         post.locked_by = None
 
-    if post_status in ("published", "scheduled"):
+    if not promoting_draft and post_status in ("published", "scheduled"):
         increment_usage(db, ctx.workspace_id, "scheduled_posts", amount=1, commit=False)
     try:
         db.commit()
@@ -930,7 +1244,7 @@ def publish_media_post_now(
     db.refresh(post)
     post.facebook_page = page
 
-    if post_status in ("failed", "needs_review"):
+    if post_status in ("failed", "needs_review") or (promoting_draft and post_status == "draft"):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=error_message or f"Failed to upload {media_kind} to Facebook.",
@@ -1104,7 +1418,10 @@ def update_scheduled_post(
     """Edit an existing scheduled post (allowed even when at the monthly quota limit)."""
     post = db.scalar(
         select(ScheduledPost)
-        .options(joinedload(ScheduledPost.facebook_page))
+        .options(
+            joinedload(ScheduledPost.facebook_page),
+            joinedload(ScheduledPost.created_by),
+        )
         .where(
             ScheduledPost.id == post_id,
             ScheduledPost.workspace_id == ctx.workspace_id,
@@ -1122,6 +1439,7 @@ def update_scheduled_post(
         )
 
     fields = payload.model_fields_set
+    previous_status = post.status
     previous_content = post.content
     previous_scheduled_for = ensure_utc(post.scheduled_for) if post.scheduled_for else None
 
@@ -1164,6 +1482,20 @@ def update_scheduled_post(
                 ),
             )
         post.status = next_status
+
+    if previous_status == "draft" and post.status == "scheduled":
+        if post.facebook_page_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Assign a connected Facebook Page before scheduling.",
+            )
+        _verify_page_ownership(db, ctx.workspace_id, post.facebook_page_id)
+        if post.scheduled_for is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Scheduled time must be in the future (Asia/Dhaka timezone).",
+            )
+        post.scheduled_for = _validate_scheduled_for_future(post.scheduled_for)
 
     updated_on_facebook = False
     if post.meta_post_id and post.facebook_page_id:

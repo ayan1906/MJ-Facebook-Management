@@ -123,11 +123,42 @@ function pageHasPostPermission(page) {
   return raw.includes('pages_manage_posts')
 }
 
-export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) {
+function toLocalDateAndTime(isoValue) {
+  if (!isoValue) return null
+  const dt = new Date(isoValue)
+  if (Number.isNaN(dt.getTime())) return null
+  const y = dt.getFullYear()
+  const m = String(dt.getMonth() + 1).padStart(2, '0')
+  const d = String(dt.getDate()).padStart(2, '0')
+  const hh = String(dt.getHours()).padStart(2, '0')
+  const mm = String(dt.getMinutes()).padStart(2, '0')
+  return { date: `${y}-${m}-${d}`, time: `${hh}:${mm}` }
+}
+
+function isImageMediaUrl(url) {
+  if (!url) return false
+  try {
+    const parsed = new URL(url)
+    const path = (parsed.pathname || '').toLowerCase()
+    if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'].some((ext) => path.endsWith(ext))) {
+      return true
+    }
+    for (const key of ['format', 'fm', 'ext']) {
+      const val = (parsed.searchParams.get(key) || '').toLowerCase().replace(/^\./, '')
+      if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(val)) return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export default function PostComposer({ draftId = '', onClearDraft, onLimitError, onRoleChange, onSuccess }) {
   const { user } = useAuth()
   const queryClient = useQueryClient()
   const fileInputRef = useRef(null)
   const idempotencyKeyRef = useRef('')
+  const [hydratedDraftId, setHydratedDraftId] = useState('')
 
   function getOrCreateIdempotencyKey() {
     if (!idempotencyKeyRef.current) {
@@ -176,6 +207,47 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
     staleTime: STALE_TIME.LIST,
   })
 
+  const draftQuery = useQuery({
+    queryKey: ['customer', user?.id, 'scheduled-post-draft', draftId],
+    queryFn: ({ signal }) => scheduledPostsApi.get(draftId, { signal }),
+    enabled: Boolean(draftId),
+    retry: 1,
+    staleTime: 0,
+  })
+
+  const loadedDraft = draftId ? draftQuery.data : null
+  if (draftId && loadedDraft && hydratedDraftId !== draftId) {
+    setHydratedDraftId(draftId)
+    setPageId(loadedDraft.facebook_page_id || '')
+    setTitle(loadedDraft.title || '')
+    setCaption(loadedDraft.content || '')
+    setHashtags([])
+    setHashtagInput('')
+    if (loadedDraft.media_url) {
+      if (loadedDraft.post_type === 'image' || isImageMediaUrl(loadedDraft.media_url)) {
+        setImageUrl(loadedDraft.media_url)
+        setLinkUrl('')
+      } else {
+        setLinkUrl(loadedDraft.media_url)
+        setImageUrl('')
+      }
+    } else {
+      setImageUrl('')
+      setLinkUrl('')
+    }
+    const localDt = toLocalDateAndTime(loadedDraft.scheduled_for)
+    if (localDt) {
+      setScheduleDate(localDt.date)
+      setScheduleTime(localDt.time)
+    }
+    setNotice('')
+    setError('')
+  } else if (!draftId && hydratedDraftId) {
+    setHydratedDraftId('')
+  }
+
+  const editingDraft = Boolean(draftId && loadedDraft && loadedDraft.status === 'draft')
+
   const callerRole = teamQuery.data?.role || 'OWNER'
   const isViewer = callerRole === 'VIEWER'
 
@@ -192,6 +264,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
 
   function invalidatePostQueries() {
     queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'scheduled-posts'] })
+    queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'scheduled-post-draft'] })
     queryClient.invalidateQueries({ queryKey: ['customer', user?.id, 'billing-usage'] })
   }
 
@@ -281,6 +354,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         const media_base64 = await fileToBase64(payload.file)
         return scheduledPostsApi.publishMediaNow({
           facebook_page_id: payload.facebook_page_id,
+          ...(payload.draft_id ? { draft_id: payload.draft_id } : {}),
           title: payload.title,
           content: payload.content,
           filename: payload.file.name,
@@ -288,6 +362,15 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
           media_base64,
           idempotency_key: payload.idempotency_key,
         })
+      }
+      if (payload.draft_id) {
+        await scheduledPostsApi.update(payload.draft_id, {
+          facebook_page_id: payload.facebook_page_id,
+          title: payload.title,
+          content: payload.content,
+          media_url: payload.media_url || payload.link_url || null,
+        })
+        return scheduledPostsApi.publishPost(payload.draft_id)
       }
       return scheduledPostsApi.publishNow({
         facebook_page_id: payload.facebook_page_id,
@@ -298,12 +381,15 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         idempotency_key: payload.idempotency_key,
       })
     },
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       setError('')
       resetComposer()
       invalidatePostQueries()
+      if (vars.draft_id && onClearDraft) onClearDraft()
       const msg = res?.meta_post_id
-        ? `Post published directly to ${res.page_name || 'Facebook Page'} (Post ID: ${res.meta_post_id}).`
+        ? vars.draft_id && vars.file
+          ? `Draft updated with uploaded media and published to ${res.page_name || 'Facebook Page'} (Post ID: ${res.meta_post_id}).`
+          : `Post published directly to ${res.page_name || 'Facebook Page'} (Post ID: ${res.meta_post_id}).`
         : `Post published directly to ${res?.page_name || 'Facebook Page'}.`
       setNotice(msg)
       if (onSuccess) onSuccess(res, 'publish')
@@ -325,6 +411,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         const media_base64 = await fileToBase64(payload.file)
         return scheduledPostsApi.publishMediaNow({
           facebook_page_id: payload.facebook_page_id,
+          ...(payload.draft_id ? { draft_id: payload.draft_id } : {}),
           title: payload.title,
           content: payload.content,
           filename: payload.file.name,
@@ -335,19 +422,36 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
           idempotency_key: payload.idempotency_key,
         })
       }
+      if (payload.draft_id) {
+        return scheduledPostsApi.update(payload.draft_id, {
+          facebook_page_id: payload.facebook_page_id,
+          title: payload.title,
+          content: payload.content,
+          media_url: payload.media_url,
+          scheduled_for: payload.scheduled_for,
+          status: payload.status,
+        })
+      }
       return scheduledPostsApi.create(payload)
     },
     onSuccess: (res, vars) => {
       setError('')
-      resetComposer()
       invalidatePostQueries()
-      setNotice(
-        vars.status === 'draft'
-          ? `Draft saved for ${res?.page_name || 'your Facebook Page'}.`
-          : vars.file
-            ? `Scheduled directly on ${res?.page_name || 'Facebook Page'} for ${scheduleDate} at ${scheduleTime}.`
-            : `Post scheduled for ${scheduleDate} at ${scheduleTime}.`,
-      )
+      if (vars.draft_id && vars.status === 'draft') {
+        setNotice(`Draft updated for ${res?.page_name || 'your Facebook Page'}.`)
+      } else {
+        resetComposer()
+        if (vars.draft_id && onClearDraft) onClearDraft()
+        setNotice(
+          vars.status === 'draft'
+            ? `Draft saved for ${res?.page_name || 'your Facebook Page'}.`
+            : vars.file
+              ? vars.draft_id
+                ? `Draft updated with uploaded media and scheduled on ${res?.page_name || 'Facebook Page'} for ${scheduleDate} at ${scheduleTime}.`
+                : `Scheduled directly on ${res?.page_name || 'Facebook Page'} for ${scheduleDate} at ${scheduleTime}.`
+              : `Post scheduled for ${scheduleDate} at ${scheduleTime}.`,
+        )
+      }
       if (onSuccess) onSuccess(res, vars.status)
     },
     onError: (err) => {
@@ -388,6 +492,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
 
     if (kind === 'publish') {
       publishMutation.mutate({
+        draft_id: editingDraft ? draftId : null,
         facebook_page_id: selectedPage.id,
         title: title.trim() || null,
         content: finalCaption,
@@ -411,6 +516,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         return
       }
       saveMutation.mutate({
+        draft_id: editingDraft ? draftId : null,
         facebook_page_id: selectedPage.id,
         title: title.trim() || null,
         content: finalCaption,
@@ -423,6 +529,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
     }
 
     saveMutation.mutate({
+      draft_id: editingDraft ? draftId : null,
       facebook_page_id: selectedPage.id,
       title: title.trim() || null,
       content: finalCaption || linkUrl.trim() || '(Photo post)',
@@ -434,6 +541,64 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
 
   return (
     <div className="space-y-4">
+      {draftId && draftQuery.isError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium"
+          style={{
+            backgroundColor: 'var(--bg-offwhite)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-on-offwhite)',
+          }}
+        >
+          <span>{formatApiError(draftQuery.error, 'Could not load this draft. It may have been deleted or belongs to another workspace.')}</span>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={() => draftQuery.refetch()} className="rounded border border-current px-2.5 py-1 text-[11px] cursor-pointer">
+              Retry
+            </button>
+            {onClearDraft && (
+              <button type="button" onClick={onClearDraft} className="rounded border border-current px-2.5 py-1 text-[11px] cursor-pointer">
+                Start New Post
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {editingDraft && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <FileEdit className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            Editing draft: <strong>{draftQuery.data.title || 'Untitled Draft'}</strong>
+          </span>
+          <div className="flex items-center gap-2">
+            <Link to="/drafts" className="text-[11px] underline">
+              Back to Drafts
+            </Link>
+            {onClearDraft && (
+              <button
+                type="button"
+                onClick={() => {
+                  resetComposer()
+                  setHydratedDraftId('')
+                  onClearDraft()
+                }}
+                className="mj-btn-secondary rounded-md px-2.5 py-1 text-[11px] cursor-pointer"
+              >
+                New Post
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {isViewer && (
         <div
           role="alert"
@@ -499,9 +664,9 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
         </div>
       )}
 
-      {pagesQuery.isLoading ? (
+      {pagesQuery.isLoading || (Boolean(draftId) && draftQuery.isLoading) ? (
         <div className="mj-surface rounded-xl p-6 text-xs" style={{ color: 'var(--text-muted)' }}>
-          Loading connected Facebook Pages...
+          {draftId && draftQuery.isLoading ? 'Loading draft...' : 'Loading connected Facebook Pages...'}
         </div>
       ) : connectedPages.length === 0 ? (
         <EmptyState
@@ -813,7 +978,7 @@ export default function PostComposer({ onLimitError, onRoleChange, onSuccess }) 
                 className="mj-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
               >
                 <FileEdit className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Save Draft</span>
+                <span>{editingDraft ? 'Update Draft' : 'Save Draft'}</span>
               </button>
             </div>
           </section>
